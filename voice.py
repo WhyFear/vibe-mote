@@ -126,71 +126,6 @@ def _cable_naming_hint(en=False):
             f"所以输入法要选的是 **Output** 那一个：本程序往 Input 那一端写。")
 
 
-UNSTICK_COOLDOWN = 600.0        # 自动解卡最短间隔（秒）：别把用户蓝牙反复关开
-
-
-async def unstick_bluetooth():
-    """把蓝牙电台关开一次 —— 拆掉"被系统 HID 攥住"的那条唯一 BLE 连接。
-
-    为什么用 Windows 的 Radio API（而不是 PnP）：
-      ① 它跟「设置 → 蓝牙」那个开关是**同一个机制**，实测**不需要管理员**；
-      ② PnP 那条路在真机上根本走不通（`Disable-PnpDevice` 对某些 Intel 电台直接报
-         "不支持" HRESULT 0x8004100c，`pnputil /restart-device` 又要求重启系统）；
-      ③ 它能**读回状态** —— 所以可以确认"确实开回来了"，绝不会把电台丢在关闭状态
-         （这正是用户最怕的事："我的蓝牙设备全没了"）。
-
-    返回 (结果, 说明)：restarted / turned-on / unavailable / failed
-    """
-    try:
-        from winrt.windows.devices.radios import Radio, RadioKind, RadioState
-    except Exception as e:
-        return "unavailable", i18n.L(f"没有 Radio API（{e!r}）",
-                                     f"the Radio API is unavailable ({e!r})")
-    radio = None
-    try:
-        for r in await Radio.get_radios_async():
-            if r.kind == RadioKind.BLUETOOTH:
-                radio = r
-                break
-    except Exception as e:
-        return "unavailable", i18n.L(f"读蓝牙电台失败：{type(e).__name__}: {e}",
-                                     f"could not read the Bluetooth radio: "
-                                     f"{type(e).__name__}: {e}")
-    if radio is None:
-        return "unavailable", i18n.L("系统里没有蓝牙电台", "no Bluetooth radio on this system")
-    if radio.state != RadioState.ON:
-        # 本来就关着：只打开，不再去关它（少一个动作少一份风险）
-        for _ in range(3):
-            try:
-                await radio.set_state_async(RadioState.ON)
-            except Exception:
-                pass
-            await asyncio.sleep(1.5)
-            if radio.state == RadioState.ON:
-                return "turned-on", i18n.L("电台原本是关的，已打开", "it was off; turned it on")
-        return "failed", i18n.L(f"打不开蓝牙（当前状态 {radio.state}）",
-                                f"could not turn Bluetooth on (state {radio.state})")
-    try:
-        await radio.set_state_async(RadioState.OFF)
-    except Exception as e:
-        return "failed", i18n.L(f"关闭蓝牙失败：{type(e).__name__}: {e}",
-                                f"could not turn Bluetooth off: {type(e).__name__}: {e}")
-    await asyncio.sleep(3.0)
-    for attempt in range(1, 4):
-        try:
-            await radio.set_state_async(RadioState.ON)
-        except Exception:
-            pass
-        await asyncio.sleep(2.0)
-        if radio.state == RadioState.ON:
-            return "restarted", i18n.L(f"第 {attempt} 次确认已开回",
-                                       f"confirmed back on (attempt {attempt})")
-    return "failed", i18n.L(f"关开之后没能开回来（当前状态 {radio.state}）—— "
-                            f"请立刻到「设置 → 蓝牙」手动打开",
-                            f"it did not come back on (state {radio.state}) — "
-                            f"turn Bluetooth back on in Settings right away")
-
-
 def pairing_hint(name, text):
     """把蓝牙那几句"天书"翻译成该干什么。
 
@@ -861,51 +796,6 @@ class VoiceRole(threading.Thread):
         """
         self._poke.set()
 
-    async def _maybe_unstick(self):
-        """连续几次"扫不到广播"之后**自动解卡**：把蓝牙关开一次。
-
-        只在**确认特征**时动手，并且处处留退路：
-          · 连续 ≥3 次「没扫到广播」（= 系统 HID 攥着唯一那条连接）才触发；
-          · 限流：10 分钟最多一次（别把用户蓝牙反复关开）；
-          · 用 Radio API（和设置里那个开关同一机制、不要管理员），**每次都读回状态确认**；
-          · 关开失败/开不回来 → 日志里立刻给出手动补救（设置里打开蓝牙 / 设备管理器启用）。
-        可用 `voice` 配置里的 `auto_unstick: false` 关掉这个行为。
-        """
-        if not bool((self.voice_spec or {}).get("auto_unstick", True)):
-            return
-        if getattr(self, "_stuck", 0) < 3:
-            return
-        now = time.time()
-        if now - getattr(self, "_unstuck_at", 0.0) < UNSTICK_COOLDOWN:
-            return
-        self._unstuck_at = now
-        self._stuck = 0
-        self._log(i18n.L("语音：连续几次都扫不到广播 —— 自动把蓝牙关开一次解卡"
-                         "（蓝牙设备会断开几秒，马上恢复）…",
-                         "Voice: several scans in a row found no advertisement — auto-cycling "
-                         "Bluetooth to unstick it (Bluetooth devices drop for a few seconds)…"))
-        try:
-            kind, detail = await unstick_bluetooth()
-        except Exception as e:
-            kind, detail = "failed", f"{type(e).__name__}: {e}"
-        if kind == "restarted":
-            self._log(i18n.L(f"语音：蓝牙已关开一次（{detail}）—— 继续重连。"
-                             f"若还不行，请把遥控器**电池取出 10 秒**再装回。",
-                             f"Voice: Bluetooth was cycled ({detail}) — reconnecting. If it still "
-                             f"fails, take the remote's battery out for 10 seconds."))
-        elif kind == "turned-on":
-            self._log(i18n.L(f"语音：蓝牙原本是关的，已帮你打开（{detail}）",
-                             f"Voice: Bluetooth was off; turned it on ({detail})"))
-        elif kind == "unavailable":
-            self._log(i18n.L(f"语音：自动解卡用不了（{detail}）—— 请手动在「设置 → 蓝牙」里"
-                             f"关开一次，或把遥控器电池取出 10 秒。",
-                             f"Voice: auto-unstick is unavailable ({detail}) — cycle Bluetooth by "
-                             f"hand in Settings, or take the remote's battery out for 10 seconds."))
-        else:
-            self._log(i18n.L(f"语音：⚠ 自动解卡没能把蓝牙开回来（{detail}）",
-                             f"Voice: ⚠ auto-unstick could not turn Bluetooth back on ({detail})"))
-        self._poke.set()                    # 立刻再试一次连接
-
     def set_addr(self, addr):
         """遥控器蓝牙地址热更新。
 
@@ -1073,65 +963,33 @@ class VoiceRole(threading.Thread):
             await asyncio.sleep(0.05)
 
     # ---------- 连接 ----------
-    def _new_client(self, dev, timeout):
-        """统一构造 BleakClient。
-
-        明确要求 UNCACHED 服务发现：bleak 在 Windows 上默认调的
-        GetGattServicesAsync() 无参重载是**走缓存**的，缓存有机会骗人。
-        （它不是「缺少 ATVV」的原因，但少一个变量总是好的。）
-        老版本 bleak 不认这个关键字就退回默认。
-        """
+    async def _try_connect(self, device, on_disconnect):
         from bleak import BleakClient
-        try:
-            return BleakClient(dev, timeout=timeout,
-                               winrt={"use_cached_services": False})
-        except TypeError:
-            return BleakClient(dev, timeout=timeout)
 
-    async def _connect_wait(self, client, timeout):
-        """超时后**不等**这个连接：bleak 的 WinRT 连接底层是 COM IAsyncAction，
-        被 asyncio.wait_for 取消时不会真正中断（会卡死 30s+）。
-        所以只等一段时间，没完成就放手，另挂回调收尾。"""
-        task = asyncio.ensure_future(client.connect())
-        done, _ = await asyncio.wait({task}, timeout=timeout)
-        if done:
-            try:
-                task.result()
-                return True
-            except Exception as e:
-                self._log(f"语音：连接失败 {type(e).__name__}: {e}")
-                return False
-        self._log(f"语音：连接超时（{timeout:.0f}s）—— 遥控器多半在休眠")
-        task.add_done_callback(lambda t: asyncio.ensure_future(self._reap(t, client)))
-        return False
-
-    async def _reap(self, task, client):
-        """迟到的连接：真连上了就关掉，别占着设备。"""
+        client = BleakClient(device, disconnected_callback=on_disconnect, timeout=10.0,
+                             winrt={"use_cached_services": False})
+        self._client = client
         try:
-            await task
-        except Exception:
-            return
-        try:
-            if client.is_connected and client is not self._client:
-                await client.disconnect()
-        except Exception:
-            pass
+            # 等 Bleak 完成 WinRT 的超时清理，再扫描或创建下一条连接。
+            await client.connect()
+        except (TimeoutError, asyncio.TimeoutError):
+            self._log("语音：连接超时 —— 遥控器可能在休眠")
+        except Exception as e:
+            self._log(f"语音：连接失败 {type(e).__name__}: {e}")
+        else:
+            return client
+        await self._close_current()
+        return None
 
     async def _close_current(self):
-        """开新会话前，把上一条连接彻底关掉。
-
-        ★ 这是「缺少 ATVV 特征」死循环的真因：遥控器的 GATT 通道只给第一个
-        客户端完整服务表，第二个客户端只剩 4 个基础服务。本进程里只要挂着
-        一条没关干净的会话（典型来源：connect 超时后那个迟到的连接），之后
-        每次新连接都会被当成第二个客户端 —— 重连治不好，只有换进程才行。
-        """
+        """释放当前 GATT 会话和订阅。"""
         c, self._client = self._client, None
         if c is None:
             return
         try:
             await c.disconnect()
-        except Exception:
-            pass
+        except Exception as e:
+            self._log(f"语音：关闭连接失败 {type(e).__name__}: {e}")
 
     async def _loop_sessions(self):
         while not self.stop_flag.is_set():
@@ -1154,12 +1012,17 @@ class VoiceRole(threading.Thread):
                 if hint and hint != getattr(self, "_last_hint", None):
                     self._last_hint = hint
                     self._log(hint)
+            finally:
+                self.connected = False
+                if self._active:
+                    self._active = False
+                    self._emit("key", {"id": "voice", "down": False})
+                self.voice.release()
+                await self._close_current()
             if self.stop_flag.is_set():
                 break
             self._emit("status", {"connected": False, "note": self.note})
-            # ★ 退避：原来固定 3 秒重试一轮，一晚上能发起上万次连接，而每次超时都是
-            #   一条"半开"的 WinRT 连接留在蓝牙栈里 —— 反倒更容易把设备拖在"已连接"
-            #   状态、再也不广播。改成成功即重置、失败越久越慢（3→6→12→24→45 封顶）。
+            # 语音订阅成功才重置退避，避免 Windows 蓝牙栈积压重复请求。
             if getattr(self, "_no_addr", False):
                 # 还没填遥控器地址：这不是"连不上"，别拿它刷"已连续 N 次没连上"
                 # （新用户首启会看到这条，容易误读成程序坏了）。
@@ -1229,16 +1092,19 @@ class VoiceRole(threading.Thread):
                                "No remote address yet (scan it on the Settings page)")
             return
         self._no_addr = False
-        await self._close_current()
         self._log(f"语音：连接遥控器 {self.addr} …")
         dev = await self._device_with_details()
         if dev is None:
             dev = BLEDevice(self.addr, "Chromecast Remote", None)
-        client = self._new_client(dev, 3.0)
-        self._client = client
-        ok = await self._connect_wait(client, 3.0)
+        loop = asyncio.get_running_loop()
+        disconnected = asyncio.Event()
 
-        if not ok:
+        def on_disconnect(client):
+            if client is self._client:
+                loop.call_soon_threadsafe(disconnected.set)
+
+        client = await self._try_connect(dev, on_disconnect)
+        if client is None and not self.stop_flag.is_set():
             # 兜底：扫一次（只在设备正好在广播时有用；HID 拿着连接时它不会广播）
             self._log("语音：直连没成，扫一次看它在不在广播（它平时不广播，属正常）…")
             found = None
@@ -1247,36 +1113,25 @@ class VoiceRole(threading.Thread):
             except Exception as e:
                 self._log(f"语音：扫描异常 {type(e).__name__}: {e}")
             if found is None:
-                self._log("语音：没扫到广播（多半被系统 HID 拿着连接）—— 重试连接")
-                # ★ 这就是"按键能用、只有语音不行"的特征：系统 HID 攥着那唯一一条 BLE 连接，
-                #   遥控器因此不广播，我们也建不起自己的 GATT 连接。连续几次都这样 → 自动解卡
-                #   （用 Windows 的 Radio API 把蓝牙关开一次；跟设置里那个开关同一个机制，
-                #    不需要管理员，也不会把电台留在禁用状态）。
-                self._stuck = getattr(self, "_stuck", 0) + 1
-                await self._maybe_unstick()
-            client = self._new_client(found or dev, 10.0)
-            self._client = client
-            ok = await self._connect_wait(client, 10.0)
+                self._log("语音：没扫到遥控器广播 —— 重试连接")
+            if not self.stop_flag.is_set():
+                client = await self._try_connect(found or dev, on_disconnect)
 
-        if not ok:
+        if client is None:
             self.note = i18n.L(
                 "未连上（按一下遥控器任意键会重试；一直不行就点「重置蓝牙电台」）",
                 "Not connected (press any remote button to retry; if it keeps failing use "
                 "“Reset Bluetooth radio”)")
             return
+        if self.stop_flag.is_set():
+            return
         self._log(f"语音：已连接遥控器 {self.addr}")
-        self._session_ok = True
-        self._stuck = 0                     # 连上了 → "卡住"计数清零（自动解卡的依据）
+        self.note = i18n.L("正在连接语音服务…", "Connecting to the voice service…")
 
         chars, uuids = [], []
-        try:
-            for s in client.services:
-                uuids.append(str(s.uuid).lower()[:8])
-                chars.extend(s.characteristics)
-        except Exception as e:
-            self._log(f"语音：枚举服务失败 {type(e).__name__}: {e}")
-            await self._close_current()
-            return
+        for service in client.services:
+            uuids.append(str(service.uuid).lower()[:8])
+            chars.extend(service.characteristics)
 
         def find(prefix):
             for c in chars:
@@ -1288,50 +1143,29 @@ class VoiceRole(threading.Thread):
         ctl = find(ATVV_CTL)
         if not (audio and status):
             self.misses += 1
+            self.note = i18n.L("暂时读不到语音服务（ATVV）",
+                               "Voice service (ATVV) is currently unavailable")
             self._log(f"语音：缺少 ATVV 特征（本次枚举到 {len(uuids)} 个服务："
                       f"{', '.join(uuids) or '空'}）")
-            if self.misses >= 3:
-                self._log("语音：连续 3 次看不到 ATVV —— 这个进程里的蓝牙会话已经"
-                          "乱了。请点「重启」重新拉起客户端（重连治不好）。")
-            if not getattr(self, "_variant_hinted", False):
-                # ★ 只看到通用服务（1800/1801/180a/180f）、没有 ab5e… → 这支遥控器
-                #   **根本没有语音服务**。真机上见过：同一款"G9N9N/GA01919"兼容款，
-                #   不同批次差别很大 —— 有的带语音，有的只有 HID 按键。这句话直接给用户
-                #   一个结论和一条出路，省得反复怀疑软件。
-                self._variant_hinted = True
+            if self.misses == 3:
                 self._log(i18n.L(
-                    "语音：这台遥控器**没有语音服务**（ATVV，ab5e0001）—— 它多半不是原装"
-                    "G9N9N / GA01919（兼容款批次差异很大：同一链接买的两支可能一支能一支不能）。"
-                    "语音功能用不了，按键映射可能仍然可用。换一支原装遥控器，"
-                    "或改用 Google TV Streamer（2024）那支遥控器即可。",
-                    "Voice: this remote has **no voice service** (ATVV, ab5e0001) — it is very "
-                    "likely not a genuine G9N9N / GA01919 (compatible units vary a lot between "
-                    "batches: two remotes from one listing can behave differently). Voice will not "
-                    "work; key mapping may still work. Use a genuine remote, or the Google TV "
-                    "Streamer (2024) remote."))
-            await self._close_current()
+                    "语音：连续 3 次读不到 ATVV，将继续重试。若一直未恢复，可点「重启整个客户端」。",
+                    "Voice: ATVV was missing three times. Retrying. If it stays unavailable, "
+                    "use “Restart the whole client”."))
             return
 
-        self.misses = 0
-        self.connected = True
-        self.note = i18n.L("已连接", "Connected")
-        self._emit("status", {"connected": True, "note": self.note})
         if self.sink:
             self.sink.reset()
 
-        loop = asyncio.get_running_loop()
-        last_frame = [0.0]
-
         def on_status(_c, data: bytearray):
-            b = bytes(data)
-            if not b:
-                return
-            loop.call_soon_threadsafe(self._on_status, b)
+            if data and self._client is client and not disconnected.is_set():
+                self._on_status(bytes(data))
 
         def on_audio(_c, data: bytearray):
+            if self._client is not client or disconnected.is_set():
+                return
             self.frames += 1
             self._session_frames += 1
-            last_frame[0] = time.time()
             if self.sink:
                 try:
                     self.sink.feed_adpcm(bytes(data))
@@ -1348,6 +1182,17 @@ class VoiceRole(threading.Thread):
             except Exception as e:
                 self._log(f"语音：GET_CAPS 发送失败（不影响收流）: {e}")
 
+        if disconnected.is_set() or not client.is_connected:
+            self.note = i18n.L("已断开", "Disconnected")
+            return
+        if self.stop_flag.is_set():
+            return
+        self.misses = 0
+        self._session_ok = True
+        self.connected = True
+        self.note = i18n.L("已连接", "Connected")
+        self._emit("status", {"connected": True, "note": self.note})
+
         how = "按一下" if self.voice.mode == "tap" else "按住"
         if self.voice.ok:
             self._log(f"语音：语音键目标 = {how} {self.voice.label}")
@@ -1355,28 +1200,12 @@ class VoiceRole(threading.Thread):
             self._log(f"语音：✗ 认不出语音键目标 {self.voice_spec} —— 语音键不会发任何键")
         self._log("语音：就绪 —— 按住遥控器【语音键】说话，松开即停")
 
-        disc = asyncio.Event()
-
-        def on_disc(_c):
-            loop.call_soon_threadsafe(disc.set)
-
-        try:
-            client._backend._disconnected_callback = on_disc      # 兜底
-        except Exception:
-            pass
-
-        # 用轮询 + 断线事件维持会话：任何一边退出就结束本次会话
-        try:
-            while not self.stop_flag.is_set():
-                if not client.is_connected:
-                    self._log("语音：连接已断开")
-                    break
-                await asyncio.sleep(0.5)
-        finally:
-            self.connected = False
-            self.note = i18n.L("已断开", "Disconnected")
-            self.voice.release()
-            await self._close_current()
+        while (not self.stop_flag.is_set() and not disconnected.is_set()
+               and client.is_connected):
+            await asyncio.sleep(0.5)
+        if not self.stop_flag.is_set():
+            self._log("语音：连接已断开")
+        self.note = i18n.L("已断开", "Disconnected")
 
     # ---------- 语音键事件 ----------
     def _on_status(self, b: bytes):
