@@ -287,7 +287,8 @@ def save_config(cfg):
     clean["profile"] = {"app": str(p.get("app") or DEFAULT_CONFIG["profile"]["app"]),
                         "ime": str(p.get("ime") or DEFAULT_CONFIG["profile"]["ime"])}
     v = cfg.get("voice") or {}
-    clean["voice"] = {"mode": "tap" if v.get("mode") == "tap" else "hold",
+    mode = v.get("mode")
+    clean["voice"] = {"mode": mode if mode in ("tap", "toggle") else "hold",
                       "key": str(v.get("key") or "RALT"),
                       "mods": [str(x).upper() for x in (v.get("mods") or [])]}
     a = cfg.get("audio") or {}
@@ -315,6 +316,8 @@ def save_config(cfg):
                        "text": str(m.get("text") or "")}
     clean["keys"] = keys_map
     if voice_alias:
+        if mode == "toggle":
+            voice_alias["mode"] = mode
         clean["voice"] = voice_alias
     # ★ 原子写：读的人不会读到半个文件。两处细节别改回去：
     #   · 临时文件名带 pid —— i18n.save_to_config() 也写 config.json，
@@ -1690,7 +1693,7 @@ class Roles:
                 label = REMOTE_LABELS.get(kid, str(kid))
                 if kid == "voice":
                     spec = self.cfg.get("voice") or {}
-                    how = "按一下" if spec.get("mode") == "tap" else "按住"
+                    how = "按一下" if spec.get("mode") in ("tap", "toggle") else "按住"
                     BUS.log(f"[按键] 语音 → {how} {spec.get('key')}")
                 else:
                     m = (self.cfg.get("keys") or {}).get(kid)
@@ -1717,6 +1720,11 @@ class Roles:
         # 否则会出现"刚启动那几秒按了没反应"。它由 _ensure_qwen_flag() 负责（见那里的注释）。
         self._ensure_qwen_flag()
         with self.lock:
+            if self.voice and self.voice.stop_flag.is_set():
+                if self.voice.is_alive():
+                    return False, i18n.L("语音连接仍在关闭，请稍后重试",
+                                         "Voice is still shutting down; retry in a moment")
+                self.voice = None
             if self.voice is None:
                 import voice as voice_mod
                 self.voice = voice_mod.VoiceRole(
@@ -1728,11 +1736,10 @@ class Roles:
                 import keys as keys_mod
                 self.keytap = keys_mod.KeyTap(self._on_event)
                 self.keytap.set_mapping(self.cfg.get("keys") or {})
-                if self.voice is not None:
-                    # 遥控器一发报文就叫醒语音角色去重连：它只在按键后醒一小会，
-                    # 而这正是唯一能连上的窗口（退避最多 45 秒，靠等会全错过）。
-                    self.keytap.on_activity = self.voice.poke
                 self.keytap.start()
+            if self.keytap and self.voice:
+                # 遥控器按键活动可以唤醒语音重连。
+                self.keytap.on_activity = self.voice.poke
         BUS.log(i18n.L("客户端已启动", "Client started"))
         BUS.push({"ev": "state", "state": state_snapshot(self.cfg, self)})
         return True, i18n.L("已启动", "Started")
@@ -1787,6 +1794,10 @@ class Roles:
         with self.lock:
             if self.voice:
                 self.voice.stop()
+                self.voice.join(timeout=4.0)
+                if self.voice.is_alive():
+                    return False, i18n.L("语音连接仍在关闭，请稍后重试",
+                                         "Voice is still shutting down; retry in a moment")
                 self.voice = None
             if self.keytap:
                 self.keytap.stop()
@@ -1797,9 +1808,8 @@ class Roles:
         return True, i18n.L("已停止", "Stopped")
 
     def restart(self):
-        self.stop(quiet=True)
-        time.sleep(0.4)
-        return self.start()
+        ok, msg = self.stop(quiet=True)
+        return self.start() if ok else (ok, msg)
 
     def apply_config(self, cfg):
         """配置保存后热更新：映射即时生效，不用重启。
@@ -2807,22 +2817,25 @@ class Handler(BaseHTTPRequestHandler):
                 threading.Thread(target=follow_elevate_log, daemon=True).start()
             return self._json({"ok": ok, "msg": msg})
         if act == "restart-app":
-            # 「重启自己」：用**启动器那套优先级**挑解释器（优先 .venv），
-            # 拉起同样权限的新实例（--takeover 会结束旧的我），然后退出。
+            # --takeover 会结束旧进程，语音角色必须先关麦并释放连接。
             import ctypes
+            was_running = ROLES and ROLES.running
+            if was_running:
+                ok, msg = ROLES.stop(quiet=True)
+                if not ok:
+                    return self._json({"ok": False, "msg": msg})
             exe = best_pythonw()
             params = f'"{os.path.join(HERE, "app.py")}" --silent --takeover'
             try:
-                if is_elevated():
-                    rc = ctypes.windll.shell32.ShellExecuteW(None, "open", exe,
-                                                             params, HERE, 0)
-                else:
-                    rc = ctypes.windll.shell32.ShellExecuteW(None, "open", exe,
-                                                             params, HERE, 0)
+                rc = ctypes.windll.shell32.ShellExecuteW(None, "open", exe, params, HERE, 0)
             except Exception as e:
+                if was_running:
+                    ROLES.start()
                 return self._json({"ok": False, "msg": i18n.L(
                     f"重启失败：{e!r}", f"Restart failed: {e!r}")})
             if rc <= 32:
+                if was_running:
+                    ROLES.start()
                 return self._json({"ok": False, "msg": i18n.L(
                     f"重启失败（返回码 {rc}）",
                     f"Restart failed (return code {rc})")})
@@ -2840,7 +2853,14 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"ok": True, "msg": i18n.L(
                     "已经是管理员身份了，不用再提权",
                     "Already running as administrator; no need to elevate again")})
+            was_running = ROLES and ROLES.running
+            if was_running:
+                ok, msg = ROLES.stop(quiet=True)
+                if not ok:
+                    return self._json({"ok": False, "msg": msg})
             ok, msg = relaunch_elevated()
+            if not ok and was_running:
+                ROLES.start()
             if ok:
                 BUS.log(i18n.L("已请求以管理员身份重启（UAC 只弹这一次，点「是」即可）",
                                "Requested a restart as administrator (this is the only "
@@ -2858,7 +2878,10 @@ class Handler(BaseHTTPRequestHandler):
                 if not vk.ok:
                     return self._json({"ok": False, "msg": i18n.L(
                         f"认不出目标键 {spec}", f"Unrecognized target key {spec}")})
-                if vk.mode == "tap":
+                if vk.mode == "toggle" and role and role._active:
+                    return self._json({"ok": False, "msg": i18n.L(
+                        "请先用遥控器结束听写", "Finish dictation with the remote first")})
+                if vk.mode in ("tap", "toggle"):
                     vk.tap()
                     msg = i18n.L(f"已按一下 {vk.label}", f"Tapped {vk.label}")
                 else:

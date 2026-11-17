@@ -157,3 +157,54 @@ class VoiceReconnectTest(unittest.IsolatedAsyncioTestCase):
         self.service.obj.close.assert_called_once()
         self.assertEqual([p["connected"] for kind, p in self.events if kind == "status"],
                          [False, True])
+
+    async def test_toggle_hot_update_finishes_with_old_shortcut_before_reconnect(self):
+        self.service.characteristics.append(SimpleNamespace(
+            uuid="ab5e0002", properties=["write-without-response"],
+        ))
+        self.role.sink = SimpleNamespace(
+            alive=True, reset=Mock(), decoder=Mock(), feed_adpcm=Mock(),
+            tail_delay=Mock(return_value=0),
+        )
+        self.role.set_voice_spec({"mode": "toggle", "key": "RALT"})
+        tap = self.start_patch(patch("voice.VoiceKey.tap", autospec=True, return_value=True))
+        open_requested = asyncio.Event()
+
+        async def write(_characteristic, data, **_):
+            if data == b"\x0c\x00":
+                open_requested.set()
+            elif data == b"\x0d\x00":
+                self.notify.await_args.args[1](None, b"\x00\x00")
+
+        writes = self.start_patch(patch.object(BleakClient, "write_gatt_char", side_effect=write))
+
+        async def discover(**_):
+            if self.discover.await_count == 2:
+                self.service.obj.close.assert_called_once()
+            return [self.service]
+
+        self.discover.side_effect = discover
+        task = asyncio.create_task(self.role._loop_sessions())
+        self.addAsyncCleanup(self.stop_role, task)
+        await asyncio.wait_for(self.ready.get(), 2)
+        old_notify = self.notify.await_args.args[1]
+        old_notify(None, bytes.fromhex("0b0100020300f70100"))
+        old_notify(None, b"\x04\x03\x02\x07")
+        old_notify(None, b"\x00\x02")
+        await asyncio.wait_for(open_requested.wait(), 2)
+        old_notify(None, b"\x04\x00\x02\x00")
+        self.notify.await_args_list[-2].args[1](None, bytearray(128))
+        self.role.set_voice_spec({"mode": "toggle", "key": "RALT"})
+        await asyncio.sleep(0.2)
+        self.assertTrue(self.role._active)
+        self.discover.assert_awaited_once()
+
+        self.role.set_voice_spec({"mode": "hold", "key": "RCTRL"})
+        await asyncio.wait_for(self.ready.get(), 2)
+        self.assertEqual([c.args[0].label for c in tap.call_args_list], ["RALT", "RALT"])
+        self.assertEqual([c.args[1] for c in writes.await_args_list], [
+            b"\x0a\x01\x00\x00\x03\x03", b"\x0c\x00", b"\x0d\x00", b"\x0a\x00\x04\x00\x01",
+        ])
+        self.assertEqual(self.role.voice.label, "RCTRL")
+        old_notify(None, b"\x04\x03\x02\x08")
+        self.assertFalse(self.role._active)

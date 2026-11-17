@@ -722,7 +722,9 @@ input[type=range]::-moz-range-thumb{width:14px;height:14px;border-radius:50%;bac
             <select id="voiceMode">
               <option value="hold" data-i18n="voice.hold">按住</option>
               <option value="tap" data-i18n="voice.tap">按一下</option>
+              <option value="toggle" data-i18n="voice.toggle">点按开关</option>
             </select>
+            <div class="hint" id="voiceToggleHint" data-i18n="voice.toggleHint" hidden></div>
           </div>
 
           <div class="field">
@@ -1115,7 +1117,7 @@ input[type=range]::-moz-range-thumb{width:14px;height:14px;border-radius:50%;bac
       'map.holdWheel': '按住 {0}·连续滚',
       'map.textEmpty': '文本（空）',
       'map.textPrefix': '文本：{0}',
-      'map.hintVoice': '语音键也可以单独在「语音」页配置；这里保存会写入按键映射表（keys.voice）。',
+      'map.hintVoice': '在这里设置快捷键。收音模式在「语音」页选择。',
       'map.hintSave': '保存会把完整配置（含其它按键）一起 POST 到 /api/config。',
       'mouse.wheelUp': '滚轮上',
       'mouse.wheelDown': '滚轮下',
@@ -1145,6 +1147,8 @@ input[type=range]::-moz-range-thumb{width:14px;height:14px;border-radius:50%;bac
       'voice.mode': '模式',
       'voice.hold': '按住',
       'voice.tap': '按一下',
+      'voice.toggle': '点按开关',
+      'voice.toggleHint': 'Typeless 空闲时短按语音键并松手，听到提示后开口。再按一次结束。单段最长 5 分钟，长段续流时可能短暂断音。',
       'voice.mods': '修饰键',
       'voice.mainKey': '主键',
       'voice.preset': '输入法预设',
@@ -1490,7 +1494,7 @@ input[type=range]::-moz-range-thumb{width:14px;height:14px;border-radius:50%;bac
       'map.holdWheel': 'Hold {0} · repeats',
       'map.textEmpty': 'Text (empty)',
       'map.textPrefix': 'Text: {0}',
-      'map.hintVoice': 'The voice key can also be configured on the Voice page; saving here writes it into the key map (keys.voice).',
+      'map.hintVoice': 'Set the shortcut here. Choose the recording mode on the Voice page.',
       'map.hintSave': 'Saving POSTs the complete config (including the other keys) to /api/config.',
       'mouse.wheelUp': 'Wheel up',
       'mouse.wheelDown': 'Wheel down',
@@ -1520,6 +1524,8 @@ input[type=range]::-moz-range-thumb{width:14px;height:14px;border-radius:50%;bac
       'voice.mode': 'Mode',
       'voice.hold': 'Hold',
       'voice.tap': 'Tap',
+      'voice.toggle': 'Press to toggle',
+      'voice.toggleHint': 'With Typeless idle, press and release the voice button, then speak after the cue. Press again to finish. Sessions last up to 5 minutes. Audio may briefly drop when a long stream restarts.',
       'voice.mods': 'Modifiers',
       'voice.mainKey': 'Main key',
       'voice.preset': 'IME preset',
@@ -2325,10 +2331,12 @@ input[type=range]::-moz-range-thumb{width:14px;height:14px;border-radius:50%;bac
     var m = (config && config.keys) ? config.keys[id] : null;
     if (m && m.type) return m;
     if (id === 'voice' && config && config.voice && config.voice.key) {
+      var mods = config.voice.mods || [];
+      var hold = config.voice.mode === 'hold';
       return {
-        type: config.voice.mode === 'tap' ? 'key' : 'hold',
+        type: hold ? (mods.length ? 'holdcombo' : 'hold') : (mods.length ? 'combo' : 'key'),
         value: config.voice.key,
-        mods: config.voice.mods || [],
+        mods: mods,
         text: ''
       };
     }
@@ -2415,6 +2423,7 @@ input[type=range]::-moz-range-thumb{width:14px;height:14px;border-radius:50%;bac
     var sel = $('#voicePreset');
     var p = sel ? VOICE_PRESETS[sel.value] : null;
     tip.textContent = (p && p.tip) ? t(p.tip) : '';
+    $('#voiceToggleHint').hidden = $('#voiceMode').value !== 'toggle';
   }
 
   /* ==================== 映射编辑面板 ==================== */
@@ -2490,14 +2499,14 @@ input[type=range]::-moz-range-thumb{width:14px;height:14px;border-radius:50%;bac
     }, true);
     // 滚轮：必须 passive:false 才拦得住页面滚动
     window.addEventListener('wheel', function (e) {
-      if (!armed) return;
+      if (!armed || !mouseSelect || selectedKey === 'voice') return;
       e.preventDefault();
       e.stopPropagation();
       takeMouse(e.deltaY < 0 ? 'wheel_up' : 'wheel_down');
     }, { capture: true, passive: false });
     // 鼠标键：点在按钮/输入框上不算（那是"取消捕获"或"改别的字段"）
     window.addEventListener('mousedown', function (e) {
-      if (!armed) return;
+      if (!armed || !mouseSelect || selectedKey === 'voice') return;
       if (e.target && e.target.closest && e.target.closest('button, select, input, textarea, a')) return;
       e.preventDefault();
       e.stopPropagation();
@@ -2554,7 +2563,10 @@ input[type=range]::-moz-range-thumb{width:14px;height:14px;border-radius:50%;bac
     var m = (config && config.keys ? config.keys[selectedKey] : null) || null;
     var shown = m || effectiveMapping(selectedKey);
 
-    $('#mapType').value = shown ? shown.type : 'key';
+    var voiceKey = selectedKey === 'voice';
+    $('#mapType').closest('.field').hidden = voiceKey;
+    $('#btnClearMap').hidden = voiceKey;
+    $('#mapType').value = voiceKey ? 'combo' : (shown ? shown.type : 'key');
     buildMods($('#mapMods'), shown ? shown.mods : []);
     $('#mapValue').value = (shown && shown.value && MOUSE_VALUES.indexOf(shown.value) < 0) ? shown.value : '';
     $('#mapText').value = (shown && shown.text) ? shown.text : '';
@@ -2562,7 +2574,7 @@ input[type=range]::-moz-range-thumb{width:14px;height:14px;border-radius:50%;bac
 
     $('#btnSaveMap').textContent = t('map.save');
 
-    if (selectedKey === 'voice') {
+    if (voiceKey) {
       hint.textContent = t('map.hintVoice');
     } else {
       hint.textContent = t('map.hintSave');
@@ -2656,6 +2668,7 @@ input[type=range]::-moz-range-thumb{width:14px;height:14px;border-radius:50%;bac
     if (document.activeElement !== $('#voiceMode')) $('#voiceMode').value = config.voice.mode || 'hold';
     if (document.activeElement !== $('#voiceKey')) $('#voiceKey').value = config.voice.key || '';
     buildMods($('#voiceMods'), config.voice.mods);
+    renderVoiceTip();
     // 设置页
     if (document.activeElement !== $('#remoteAddr')) $('#remoteAddr').value = config.remote_addr || '';
     var g = $('#gain');
@@ -3370,7 +3383,7 @@ input[type=range]::-moz-range-thumb{width:14px;height:14px;border-radius:50%;bac
     $('#mapType').addEventListener('change', syncMappingFields);
     bindCapture($('#mapCapture'), $('#mapValue'), $('#mapCaptureHint'), function () {
       var type = $('#mapType').value;
-      return type === 'combo' || type === 'holdcombo';
+      return selectedKey !== 'voice' && (type === 'combo' || type === 'holdcombo');
     }, $('#mapMouse'));
     $('#btnSaveMap').addEventListener('click', function () {
       if (!selectedKey) return;
@@ -3383,7 +3396,13 @@ input[type=range]::-moz-range-thumb{width:14px;height:14px;border-radius:50%;bac
         toast(t('toast.textEmptyWarn'), false);
       }
       if (!config) return;
-      config.keys[selectedKey] = m;
+      if (selectedKey === 'voice') {
+        config.voice.key = m.value;
+        config.voice.mods = m.mods;
+        delete config.keys.voice;
+      } else {
+        config.keys[selectedKey] = m;
+      }
       saveConfig();
       renderConfigAll();
     });
@@ -3437,13 +3456,15 @@ input[type=range]::-moz-range-thumb{width:14px;height:14px;border-radius:50%;bac
 
     // 语音页
     bindCapture($('#voiceCapture'), $('#voiceKey'), $('#voiceCaptureHint'), function () { return false; });
+    $('#voiceMode').addEventListener('change', renderVoiceTip);
     $('#voicePreset').addEventListener('change', function (e) {
       var p = VOICE_PRESETS[e.target.value];
+      if (p) {
+        $('#voiceMode').value = p.mode;
+        $('#voiceKey').value = p.key;
+        buildMods($('#voiceMods'), p.mods);
+      }
       renderVoiceTip();
-      if (!p) return; // 自定义：不动现有值
-      $('#voiceMode').value = p.mode;
-      $('#voiceKey').value = p.key;
-      buildMods($('#voiceMods'), p.mods);
     });
     $('#btnSaveVoice').addEventListener('click', function () {
       if (!config) return;
@@ -3452,6 +3473,7 @@ input[type=range]::-moz-range-thumb{width:14px;height:14px;border-radius:50%;bac
         key: ($('#voiceKey').value || '').trim().toUpperCase(),
         mods: readMods($('#voiceMods'))
       };
+      delete config.keys.voice;
       saveConfig().then(function () { renderConfigAll(); });
     });
     $('#btnTestVoice').addEventListener('click', function () {

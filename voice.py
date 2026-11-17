@@ -3,9 +3,9 @@
 
 两条链路都在 ATVV 私有服务（ab5e0001）上，和普通按键走的 HID 完全不同：
 
-    ab5e0002  控制特征（写）   —— 连上后发一次 GET_CAPS 让遥控器进录音态
-    ab5e0003  音频特征（通知） —— 16kHz IMA ADPCM，128 字节一帧，无帧头
-    ab5e0004  状态特征（通知） —— b[0]==0x04 按住语音键 / 0x00 松开
+    ab5e0002  控制特征（写）   —— 查询能力、开关麦和保活
+    ab5e0003  音频特征（通知） —— 16kHz IMA ADPCM，无帧头
+    ab5e0004  状态特征（通知） —— 音频起停、同步和能力响应
 
 音频处理全部用纯 Python（不依赖 numpy）：128B ADPCM → 256 个 16k 样本 →
 去直流 → 线性插值升到 48k → 增益 / AGC → 软限幅 → 虚拟声卡。
@@ -183,9 +183,9 @@ class ImaDecoder:
         self.predictor = 0
         self.index = 0
 
-    def reset(self):
-        self.predictor = 0
-        self.index = 0
+    def reset(self, predictor=0, index=0):
+        self.predictor = predictor
+        self.index = index
 
     def decode(self, data: bytes) -> list:
         pred, idx = self.predictor, self.index
@@ -422,6 +422,14 @@ class Sink:
         self.dc.x1 = self.dc.y1 = 0.0
         self.hp.reset()
         self.rs.prev = 0.0
+
+    def tail_delay(self):
+        chunk = int(SR_OUT * 0.02) * 4
+        with self.lock:
+            # The pump writes full blocks. Pad the final partial block with silence.
+            self.buf.extend(bytes(-len(self.buf) % chunk))
+            queued = len(self.buf) / (SR_OUT * 4)
+        return min(0.5, queued + self.stream.latency + 0.02)
 
     def stop(self):
         self.alive = False
@@ -706,7 +714,7 @@ class VoiceKey:
         self.spec = spec or {}
         parsed = spec_to_vk(self.spec)
         self.ok = parsed is not None
-        self.mode, self.mods, self.key = parsed or ("hold", [], 0)
+        self.mode, self.mods, self.key = parsed or (self.spec.get("mode") or "hold", [], 0)
         self.down = False
 
     @property
@@ -732,13 +740,12 @@ class VoiceKey:
 
     def tap(self):
         if not self.ok:
-            return
-        for m in self.mods:
-            keys.key_down(m)
-        keys.key_down(self.key)
+            return False
+        pressed = [keys.key_down(vk) for vk in [*self.mods, self.key]]
         keys.key_up(self.key)
         for m in reversed(self.mods):
             keys.key_up(m)
+        return all(pressed)
 
     def clear_stuck(self):
         """启动时补一次抬起：上次进程在「按住」期间被杀，键会一直处于按下态。"""
@@ -751,6 +758,331 @@ class VoiceKey:
         for m in reversed(self.mods):
             keys.key_up(m)
         return True
+
+
+class ToggleSession:
+    """One point-and-release dictation session at a time on an existing ATVV connection."""
+
+    CAPS = b"\x0a\x01\x00\x00\x03\x03"
+    AUDIO_TIMEOUT = 2.0
+    KEEPALIVE = 4.0
+    STREAM_REFRESH = 55.0  # Chromecast can stop a single stream at 60 seconds despite MIC_EXTEND.
+    MAX_DURATION = 300.0
+    CLOSE_TIMEOUT = 1.0
+
+    def __init__(self, role, client, control):
+        self.role = role
+        self.client = client
+        self.control = control
+        self.key = role.voice
+        self.addr = role.addr
+        props = getattr(control, "properties", ())
+        self.can_write = "write" in props or "write-without-response" in props
+        self.with_response = "write" in props and "write-without-response" not in props
+        self.wake = asyncio.Event()
+        self.now = asyncio.get_running_loop().time
+        self.capable = False
+        self.caps_due = None
+        self.phase = "idle"
+        self.stream_id = None
+        self.last_press_id = None
+        self.sync = None
+        self.started_at = None
+        self.shortcut_sent = False
+        self.audio_due = self.extend_due = self.refresh_due = 0.0
+        self.open_pending = False
+        self.close_pending = set()
+        self.close_until = self.drain_until = 0.0
+        self.finish_note = ""
+        self.received_frames = 0
+        self.exiting = self.reconnect = False
+
+    def note(self, message):
+        self.role.note = message
+        self.role._emit("status", {"connected": self.role.connected, "note": message})
+
+    def can_start(self):
+        return (not self.exiting and not self.role.stop_flag.is_set()
+                and self.role.voice_spec == self.key.spec and self.role.addr == self.addr)
+
+    async def write(self, command):
+        await asyncio.wait_for(
+            self.client.write_gatt_char(self.control, command, response=self.with_response),
+            timeout=self.CLOSE_TIMEOUT,
+        )
+
+    async def negotiate(self):
+        if not self.can_write:
+            self.note(i18n.L("点按不可用：遥控器没有可写的语音控制特征",
+                             "Toggle unavailable: no writable voice control characteristic"))
+            return
+        self.caps_due = self.now() + self.AUDIO_TIMEOUT
+        self.note(i18n.L("正在确认点按能力…", "Checking toggle support…"))
+        try:
+            await self.write(self.CAPS)
+        except Exception as e:
+            self.caps_due = None
+            self.role._log(f"语音：点按 GET_CAPS 失败 {e!r}")
+            self.note(i18n.L("点按不可用：语音能力查询失败",
+                             "Toggle unavailable: voice capability request failed"))
+
+    def status(self, data):
+        op = data[0]
+        if op == 0x0B:
+            self.caps_due = None
+            self.capable = (self.can_write and len(data) >= 7 and data[1:3] == b"\x01\x00"
+                            and bool(data[3] & 0x02) and data[4] == 0x03)
+            self.role._log(f"语音：点按 ATVV CAPS {data.hex()}")
+            if self.phase == "idle" and not self.exiting:
+                if self.capable:
+                    self.note(i18n.L("点按就绪 · 按语音键开始", "Toggle ready · press to start"))
+                else:
+                    self.note(i18n.L("点按需要 ATVV 1.0、16 kHz 和按住说话能力",
+                                     "Toggle requires ATVV 1.0, 16 kHz and hold-to-talk support"))
+        elif op == 0x04 and len(data) >= 4:
+            self.audio_started(data[1], data[2], data[3])
+        elif op == 0x00 and len(data) >= 2:
+            self.audio_stopped(data[1])
+        elif op == 0x0A and len(data) >= 7:
+            if data[1] == 0x02 and data[6] <= 88:
+                state = (int.from_bytes(data[4:6], "big", signed=True), data[6])
+                if self.stream_id is not None and self.phase != "closing" and self.role.sink:
+                    self.role.sink.decoder.reset(*state)
+                elif self.phase in ("idle", "opening"):
+                    self.sync = state
+            elif data[1] != 0x02 and self.started_at is not None:
+                self.finish(i18n.L("遥控器切换了音频编码", "Remote switched audio codecs"))
+        elif op == 0x0C and self.phase == "opening" and not self.open_pending:
+            self.role._log(f"语音：点按 ATVV MIC_OPEN_ERROR {data.hex()}")
+            self.finish(i18n.L("遥控器拒绝续流", "Remote refused to reopen the microphone"))
+
+    def audio_started(self, reason, codec, stream_id):
+        self.role._log(f"语音：点按 ATVV START reason={reason:#04x} codec={codec:#04x} "
+                       f"stream={stream_id} rx={self.received_frames}")
+        if reason == 0x03 and 1 <= stream_id <= 0x80:
+            if stream_id == self.last_press_id:
+                return
+            self.last_press_id = stream_id
+            if self.phase == "closing":
+                self.stream_id = stream_id
+                self.close_pending.add(stream_id)
+            elif self.phase != "idle":
+                self.stream_id = stream_id
+                self.finish(i18n.L("点按结束", "Finished by remote button"))
+            elif self.capable and self.can_start():
+                self.stream_id = stream_id
+                if codec != 0x02 or not self.role.sink or not self.role.sink.alive:
+                    self.finish(i18n.L("点按不可用：16 kHz 音频出口未就绪",
+                                       "Toggle unavailable: 16 kHz audio output is not ready"))
+                elif self.key.ok:
+                    self.phase = "holding"
+                    self.started_at = self.now()
+                    self.audio_due = self.started_at + self.AUDIO_TIMEOUT
+                    self.reset_decoder()
+                    self.role._session_frames = 0
+                    self.role.sessions += 1
+                    self.role._active = True
+                    if self.role.relay_obj:
+                        self.role.relay_obj.active_holder = False
+                    self.role._emit("key", {"id": "voice", "down": True})
+                    self.note(i18n.L("正在接通遥控器音频…", "Opening remote audio…"))
+                else:
+                    self.finish(i18n.L("语音快捷键无效", "Invalid voice shortcut"))
+        elif reason == 0x00 and stream_id == 0 and self.can_write:
+            if self.phase == "opening" and not self.open_pending and self.now() < self.audio_due:
+                if self.stream_id != 0:
+                    self.stream_id = 0
+                    if codec != 0x02:
+                        self.finish(i18n.L("续流编码不支持", "Reopened stream uses an unsupported codec"))
+                    else:
+                        self.reset_decoder()
+            elif self.phase not in ("streaming", "refreshing"):
+                # A late MIC_OPEN response is never a new physical gesture.
+                if self.phase in ("idle", "closing"):
+                    self.stream_id = stream_id
+                    self.finish(i18n.L("已关闭迟到的音频流", "Closed a late audio stream"))
+                self.close_pending.add(stream_id)
+        self.wake.set()
+
+    def reset_decoder(self):
+        if self.role.sink:
+            self.role.sink.decoder.reset(*(self.sync or (0, 0)))
+        self.sync = None
+
+    def audio_stopped(self, reason):
+        self.role._log(f"语音：点按 ATVV STOP reason={reason:#04x} stream={self.stream_id} "
+                       f"rx={self.received_frames}")
+        if self.phase == "closing":
+            if reason != 0x04:
+                self.stream_id = None
+        elif ((self.phase == "holding" and reason == 0x02)
+              or (self.phase == "refreshing" and reason == 0x00)):
+            self.stream_id = self.sync = None
+            self.audio_due = (self.refresh_due if self.phase == "refreshing"
+                              else self.now() + self.AUDIO_TIMEOUT)
+            self.phase = "opening"
+            self.open_pending = True
+        elif self.phase == "refreshing" and reason == 0x04:
+            self.stream_id = None
+        elif self.stream_id is not None and self.started_at is not None and reason not in (0x00, 0x02):
+            self.stream_id = self.sync = None
+            if reason == 0x04:
+                # The replacement START carries the new stream ID. STOP has no ID.
+                self.phase = "replacing"
+                self.open_pending = False
+                self.audio_due = self.now() + self.AUDIO_TIMEOUT
+            else:
+                self.finish(i18n.L("遥控器收音已中断", "Remote audio stopped unexpectedly"))
+        self.wake.set()
+
+    def audio(self, data):
+        if not data:
+            return
+        self.received_frames += 1
+        now = self.now()
+        if (self.stream_id is None or self.phase == "closing"
+                or now >= self.audio_due or self.started_at is None):
+            return
+        if self.phase == "holding":
+            self.audio_due = now + self.AUDIO_TIMEOUT
+            return
+        if not self.shortcut_sent and not self.can_start():
+            return
+        sink = self.role.sink
+        if not sink or not sink.alive:
+            self.finish(i18n.L("虚拟声卡已断开", "Virtual audio cable disconnected"))
+            return
+        try:
+            sink.feed_adpcm(bytes(data))
+        except Exception as e:
+            self.role._log(f"语音：点按音频输出失败 {e!r}")
+            self.finish(i18n.L("音频输出失败", "Audio output failed"))
+            return
+        self.role.frames += 1
+        self.role._session_frames += 1
+        self.audio_due = now + self.AUDIO_TIMEOUT
+        if self.phase == "opening":
+            if not self.shortcut_sent:
+                if not self.can_start():
+                    return
+                if not self.key.tap():
+                    self.finish(i18n.L("语音快捷键发送失败", "Could not send the voice shortcut"))
+                    return
+                self.shortcut_sent = True
+                self.note(i18n.L("点按收音中 · 再按一次结束", "Listening · press again to finish"))
+            self.phase = "streaming"
+            self.extend_due = now + self.KEEPALIVE
+            self.refresh_due = now + self.STREAM_REFRESH
+            self.role._log(f"语音：点按续流已收到音频 stream={self.stream_id} "
+                           f"rx={self.received_frames}")
+            self.wake.set()
+
+    def finish(self, note):
+        if self.phase == "closing":
+            return
+        if self.stream_id is None and (self.phase == "refreshing"
+                                       or (self.phase == "opening" and not self.open_pending)):
+            self.stream_id = 0  # An in-flight software start may not have acknowledged yet.
+        self.phase = "closing"
+        self.open_pending = False
+        if self.stream_id is not None:
+            self.close_pending.add(self.stream_id)
+        self.close_until = self.now() + self.CLOSE_TIMEOUT
+        sink = self.role.sink
+        delay = sink.tail_delay() if self.shortcut_sent and sink and sink.alive else 0
+        self.drain_until = self.now() + delay
+        self.finish_note = note
+        self.wake.set()
+
+    def complete(self):
+        if self.started_at is not None:
+            self.started_at = None
+            if self.shortcut_sent:
+                self.shortcut_sent = False
+                if not self.key.tap():
+                    self.role._log("语音：点按结束快捷键发送失败")
+                    self.finish_note += i18n.L(" · 结束快捷键发送失败", " · Stop shortcut failed")
+            self.role._active = False
+            self.role._emit("key", {"id": "voice", "down": False})
+        self.phase = "idle"
+        self.stream_id = self.sync = None
+        self.note(self.finish_note)
+        self.role._log(f"语音：{self.finish_note} · "
+                       f"本段 {self.role._session_frames} 帧 rx={self.received_frames}")
+
+    async def poll(self):
+        now = self.now()
+        if self.caps_due is not None and now >= self.caps_due:
+            self.caps_due = None
+            self.note(i18n.L("点按不可用：遥控器未确认语音能力",
+                             "Toggle unavailable: no remote voice capability response"))
+        if self.started_at is not None and self.phase != "closing":
+            if now >= self.started_at + self.MAX_DURATION:
+                self.finish(i18n.L("已到 5 分钟录音上限", "Reached the 5-minute recording limit"))
+            elif now >= self.audio_due or (self.phase == "refreshing" and now >= self.refresh_due):
+                self.finish(i18n.L("遥控器音频超时", "Remote audio timed out"))
+        if self.close_pending:
+            stream_id = self.close_pending.pop()
+            if self.client.is_connected:
+                try:
+                    await self.write(bytes((0x0D, stream_id)))
+                    self.role._log(f"语音：点按 ATVV MIC_CLOSE stream={stream_id}")
+                except Exception as e:
+                    self.role._log(f"语音：点按关麦失败 {e!r}")
+                    self.reconnect = True
+                    self.finish_note += i18n.L(" · 关麦失败，重连", " · Mic close failed, reconnecting")
+        if self.phase == "closing":
+            now = self.now()
+            if (not self.close_pending and now >= self.drain_until
+                    and (self.stream_id is None or not self.client.is_connected
+                         or now >= self.close_until)):
+                if self.stream_id is not None and self.client.is_connected:
+                    self.reconnect = True
+                    self.finish_note += i18n.L(" · 遥控器未确认关麦，重连",
+                                               " · Mic close unconfirmed, reconnecting")
+                self.complete()
+        elif self.phase == "opening" and self.open_pending:
+            self.open_pending = False
+            await self.write_in_session(b"\x0c\x00")
+        elif self.phase == "streaming":
+            if now >= self.refresh_due:
+                self.phase = "refreshing"
+                self.refresh_due = now + self.AUDIO_TIMEOUT
+                self.role._log("语音：点按长录音关麦续流")
+                await self.write_in_session(bytes((0x0D, self.stream_id)))
+            elif now >= self.extend_due:
+                self.extend_due = now + self.KEEPALIVE
+                await self.write_in_session(bytes((0x0E, self.stream_id)))
+
+    async def write_in_session(self, command):
+        try:
+            await self.write(command)
+            if command[0] == 0x0C:
+                self.role._log("语音：点按 ATVV MIC_OPEN")
+        except Exception as e:
+            self.role._log(f"语音：点按 ATVV 写入失败 {command.hex()} {e!r}")
+            self.finish(i18n.L("遥控器语音控制失败", "Remote voice command failed"))
+
+    async def wait(self):
+        try:
+            await asyncio.wait_for(self.wake.wait(), timeout=0.1)
+        except asyncio.TimeoutError:
+            pass
+
+    async def shutdown(self, note):
+        self.exiting = True
+        if self.phase != "idle":
+            self.finish(note)
+        try:
+            until = self.now() + 2 * self.CLOSE_TIMEOUT
+            while (self.phase == "closing" or self.close_pending) and self.now() < until:
+                self.wake.clear()
+                await self.poll()
+                if self.phase == "closing":
+                    await self.wait()
+        finally:
+            if self.started_at is not None:
+                self.complete()
 
 
 # ============================================================ 语音角色
@@ -784,7 +1116,7 @@ class VoiceRole(threading.Thread):
         self._audio_task = None
         self._watch = None
         self._client = None
-        self._loop = None
+        self._toggle = None
 
     # ---------- 对外 ----------
     def poke(self):
@@ -823,8 +1155,13 @@ class VoiceRole(threading.Thread):
         self._emit("log", msg)
 
     def set_voice_spec(self, spec):
-        self.voice_spec = spec or self.voice_spec
-        self.voice = VoiceKey(self.voice_spec)
+        if spec:
+            self.voice_spec = dict(spec)
+
+    def _apply_voice_spec(self):
+        if self.voice_spec != self.voice.spec:
+            self.voice.release()
+            self.voice = VoiceKey(self.voice_spec)
 
     # ---------- 线程主体 ----------
     def run(self):
@@ -842,7 +1179,7 @@ class VoiceRole(threading.Thread):
                                                  f"Voice thread exited: {e}")})
 
     async def _main(self):
-        self._loop = asyncio.get_running_loop()
+        self._apply_voice_spec()
         if self.voice.clear_stuck():
             self._log("语音键：清掉上次残留的按下状态")
 
@@ -951,13 +1288,13 @@ class VoiceRole(threading.Thread):
         明显变差 —— 这个「双份」曾被认为是"千问不认虚拟声卡"。
         所以：只有「按住键盘语音键、且遥控器没在说话」时才直通。
         """
-        vks = self.voice.mods + [self.voice.key] if self.voice.ok else []
         while not self.stop_flag.is_set():
-            if self.relay_obj and vks:
+            if self.relay_obj:
+                vks = self.voice.mods + [self.voice.key] if self.voice.ok else []
                 # `all` 而不是 `any`：组合键要**整组**按住才算"在按语音键"。
                 # 写成 any 的话，只要碰一下 Ctrl（很多组合键的修饰键）就开直通，
                 # 真实麦克风会被悄悄混进虚拟声卡里。
-                held = all(keys.key_is_down(v) for v in vks)
+                held = vks and all(keys.key_is_down(v) for v in vks)
                 self.relay_obj.active_holder = bool(held) and not bool(
                     getattr(self, "_active", False))
             await asyncio.sleep(0.05)
@@ -993,6 +1330,8 @@ class VoiceRole(threading.Thread):
 
     async def _loop_sessions(self):
         while not self.stop_flag.is_set():
+            self._apply_voice_spec()
+            addr = self.addr
             try:
                 await self._session()
             except asyncio.CancelledError:
@@ -1013,15 +1352,28 @@ class VoiceRole(threading.Thread):
                     self._last_hint = hint
                     self._log(hint)
             finally:
-                self.connected = False
-                if self._active:
-                    self._active = False
-                    self._emit("key", {"id": "voice", "down": False})
-                self.voice.release()
-                await self._close_current()
+                toggle, self._toggle = self._toggle, None
+                try:
+                    if toggle:
+                        if self.stop_flag.is_set():
+                            note = i18n.L("客户端已停止", "Client stopped")
+                        elif addr != self.addr or self.voice_spec != self.voice.spec:
+                            note = i18n.L("语音配置已切换", "Voice settings changed")
+                        else:
+                            note = i18n.L("遥控器连接已中断", "Remote connection interrupted")
+                        await toggle.shutdown(note)
+                finally:
+                    self.connected = False
+                    if self._active:
+                        self._active = False
+                        self._emit("key", {"id": "voice", "down": False})
+                    self.voice.release()
+                    await self._close_current()
             if self.stop_flag.is_set():
                 break
             self._emit("status", {"connected": False, "note": self.note})
+            if addr != self.addr or self.voice_spec != self.voice.spec:
+                continue
             # 语音订阅成功才重置退避，避免 Windows 蓝牙栈积压重复请求。
             if getattr(self, "_no_addr", False):
                 # 还没填遥控器地址：这不是"连不上"，别拿它刷"已连续 N 次没连上"
@@ -1081,7 +1433,8 @@ class VoiceRole(threading.Thread):
         from bleak.backends.device import BLEDevice
 
         self._session_ok = False
-        if not (self.addr or "").strip():
+        addr = self.addr
+        if not (addr or "").strip():
             # 出厂默认地址是空的（不把开发机那支遥控器的地址写进公开仓库），
             # 所以新用户第一次启动会走到这里：说清楚该干什么，别刷超时。
             self._no_addr = True
@@ -1092,10 +1445,10 @@ class VoiceRole(threading.Thread):
                                "No remote address yet (scan it on the Settings page)")
             return
         self._no_addr = False
-        self._log(f"语音：连接遥控器 {self.addr} …")
+        self._log(f"语音：连接遥控器 {addr} …")
         dev = await self._device_with_details()
         if dev is None:
-            dev = BLEDevice(self.addr, "Chromecast Remote", None)
+            dev = BLEDevice(addr, "Chromecast Remote", None)
         loop = asyncio.get_running_loop()
         disconnected = asyncio.Event()
 
@@ -1109,7 +1462,7 @@ class VoiceRole(threading.Thread):
             self._log("语音：直连没成，扫一次看它在不在广播（它平时不广播，属正常）…")
             found = None
             try:
-                found = await BleakScanner.find_device_by_address(self.addr, timeout=4.0)
+                found = await BleakScanner.find_device_by_address(addr, timeout=4.0)
             except Exception as e:
                 self._log(f"语音：扫描异常 {type(e).__name__}: {e}")
             if found is None:
@@ -1123,9 +1476,9 @@ class VoiceRole(threading.Thread):
                 "Not connected (press any remote button to retry; if it keeps failing use "
                 "“Reset Bluetooth radio”)")
             return
-        if self.stop_flag.is_set():
+        if self.stop_flag.is_set() or self.addr != addr:
             return
-        self._log(f"语音：已连接遥控器 {self.addr}")
+        self._log(f"语音：已连接遥控器 {addr}")
         self.note = i18n.L("正在连接语音服务…", "Connecting to the voice service…")
 
         chars, uuids = [], []
@@ -1157,12 +1510,20 @@ class VoiceRole(threading.Thread):
         if self.sink:
             self.sink.reset()
 
+        toggle = self._toggle = ToggleSession(self, client, ctl) if self.voice.mode == "toggle" else None
+
         def on_status(_c, data: bytearray):
             if data and self._client is client and not disconnected.is_set():
-                self._on_status(bytes(data))
+                if toggle:
+                    toggle.status(bytes(data))
+                elif not self.stop_flag.is_set():
+                    self._on_status(bytes(data))
 
         def on_audio(_c, data: bytearray):
             if self._client is not client or disconnected.is_set():
+                return
+            if toggle:
+                toggle.audio(data)
                 return
             self.frames += 1
             self._session_frames += 1
@@ -1175,7 +1536,9 @@ class VoiceRole(threading.Thread):
         # 音频订阅必须先于状态订阅，避免丢掉起始帧
         await client.start_notify(audio, on_audio)
         await client.start_notify(status, on_status)
-        if ctl:
+        if toggle:
+            await toggle.negotiate()
+        elif ctl:
             try:
                 await client.write_gatt_char(ctl, bytes([0x0A, 0x00, 0x04, 0x00, 0x01]),
                                              response=False)
@@ -1190,19 +1553,36 @@ class VoiceRole(threading.Thread):
         self.misses = 0
         self._session_ok = True
         self.connected = True
-        self.note = i18n.L("已连接", "Connected")
+        if not toggle:
+            self.note = i18n.L("已连接", "Connected")
         self._emit("status", {"connected": True, "note": self.note})
 
-        how = "按一下" if self.voice.mode == "tap" else "按住"
+        how = "按一下" if self.voice.mode in ("tap", "toggle") else "按住"
         if self.voice.ok:
             self._log(f"语音：语音键目标 = {how} {self.voice.label}")
         else:
             self._log(f"语音：✗ 认不出语音键目标 {self.voice_spec} —— 语音键不会发任何键")
-        self._log("语音：就绪 —— 按住遥控器【语音键】说话，松开即停")
+        if toggle:
+            self._log("语音：就绪 —— 点按模式，按一次开始，再按一次结束")
+        else:
+            self._log("语音：就绪 —— 按住遥控器【语音键】说话，松开即停")
 
         while (not self.stop_flag.is_set() and not disconnected.is_set()
                and client.is_connected):
-            await asyncio.sleep(0.5)
+            if self.addr != addr:
+                return
+            if self.voice_spec != self.voice.spec:
+                if toggle or self.voice_spec.get("mode") == "toggle":
+                    return
+                self._apply_voice_spec()
+            if toggle:
+                toggle.wake.clear()
+                await toggle.poll()
+                if toggle.reconnect:
+                    return
+                await toggle.wait()
+            else:
+                await asyncio.sleep(0.5)
         if not self.stop_flag.is_set():
             self._log("语音：连接已断开")
         self.note = i18n.L("已断开", "Disconnected")
@@ -1241,4 +1621,3 @@ class VoiceRole(threading.Thread):
 
     def stop(self):
         self.stop_flag.set()
-        self.voice.release()
