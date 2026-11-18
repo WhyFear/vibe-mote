@@ -2,7 +2,7 @@
 """中英双语 —— 后端只负责「界面要显示的消息」。
 
 分工：
-  · 界面自身的文字（按钮/标题/提示）由前端 `web/index.html` 里的 I18N 字典负责；
+  · 界面自身的文字（按钮/标题/提示）由前端 `web/i18n.js` 里的 I18N 字典负责；
   · 后端产生的、**会显示在界面上的**文字（依赖说明、预设方案名与备注、清理清单、
     角色状态备注、体检输出、动作回复）由这里负责；
   · **内部诊断日志保持中文**（角色日志、ATLL/音频细节、frida 细节）—— 那些是排障用的
@@ -29,13 +29,12 @@ CONFIG = os.path.join(HERE, "config.json")
 _lock = threading.Lock()
 _lang = "zh"
 # 写 config.json 的**唯一**一把锁。
-# ⚠ 为什么放在这里：写 config.json 的有两个地方 —— app.py 的 `save_config()` 和本文件的
+# ⚠ 为什么放在这里：写 config.json 的有两个地方 —— app_config.py 的 `save_config()` 和本文件的
 # `save_to_config()`。它们在**同一个进程**里，而且界面上「保存设置」和「切语言」
 # 完全可能同时发生。原来两边都用 `CONFIG + ".tmp"` 这一个临时文件名：
 # A 写 tmp → B 把 tmp 覆盖掉 → A replace 走了 B 的内容 → B replace 时文件已经没了
 # （异常被吞）→ 结果要么丢一次修改，要么**在程序目录里留下一个 config.json.tmp**
 # （那里面会是用户完整的配置：蓝牙地址 + 整套键位）。
-# app.py 已经 import 了 i18n，所以把锁放这里两边都能用。
 CONFIG_LOCK = threading.Lock()
 
 
@@ -74,7 +73,7 @@ def load_from_config():
 def save_to_config(lang):
     """界面切语言时写回 config.json —— **只动 lang 这一项**，其它字段原样保留。"""
     v = set_lang(lang)
-    # 跟 app.save_config() 共用一把锁 + 一个唯一的临时文件名（见 CONFIG_LOCK 的注释）
+    # 跟 app_config.save_config() 共用一把锁 + 一个唯一的临时文件名（见 CONFIG_LOCK 的注释）
     with CONFIG_LOCK:
         try:
             cfg = {}

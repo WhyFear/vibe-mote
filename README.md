@@ -329,7 +329,7 @@ python -m pip download -r requirements-keys.txt -d wheels    :: 可选，约 130
 > 两点提示：
 > · **清华 TUNA 会返回空索引**（`from versions: none`），所以排在最后，别手动指定它；
 > · **没有收录网易 163**：它的 PyPI 镜像早已停止同步，用它会装出老版本。
-> 想换源：改 `app.py` 顶部的 `PIP_MIRRORS` 表。
+> 想换源：改 `app_install.py` 中的 `PIP_MIRRORS` 表。
 
 ---
 

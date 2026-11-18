@@ -324,7 +324,7 @@ have to think about it.
 > Two notes:
 > · **TUNA (清华) returns an empty index** (`from versions: none`), so it is last — don't pick it manually;
 > · **NetEase 163 is not included**: its PyPI mirror stopped syncing long ago, so using it would install an outdated version.
-> To change sources: edit the `PIP_MIRRORS` table at the top of `app.py`.
+> To change sources: edit the `PIP_MIRRORS` table in `app_install.py`.
 
 ---
 
