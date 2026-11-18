@@ -29,6 +29,7 @@ import sys
 import threading
 import time
 import webbrowser
+from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
@@ -47,6 +48,7 @@ if HERE not in sys.path:
 # 中英双语：界面自己管界面上的字，后端管"要显示在界面上的消息"（见 i18n.py）。
 # 只依赖标准库，所以可以模块级导入 —— 不必像 voice/keys 那样延迟导入。
 import i18n  # noqa: E402  （必须在 sys.path 之后就位）
+from launcher import autostart_command, remember_session_exit, session_exit_marker
 
 APP_NAME = "VibeMote"
 APP_VERSION = "1.1.0"          # 报 bug 时请带上这个版本号（界面「设置 → 界面」能看到）
@@ -59,11 +61,11 @@ LOCK_PORT = LOCKS
 VENV = os.path.join(HERE, ".venv")
 VENV_PY = os.path.join(VENV, "Scripts", "python.exe")
 AUTOSTART_NAME = "VibeMote"
-AUTOSTART_VBS = os.path.join(HERE, "启动遥控器.vbs")
 # 启动器靠它判断"界面真的起来了"（内容：端口 + pid）
 READY = os.path.join(HERE, "_ready.txt")
 # 「上次是不是正常退出」的记录：正常退出时删掉（见 main 的清理段）
 RUNSTATE = os.path.join(HERE, "_run_state.txt")
+TRAY = None
 
 DEFAULT_PORT = 8787
 CREATE_NO_WINDOW = 0x08000000
@@ -1433,9 +1435,8 @@ def enable_qwen_flag(on_line):
 
 # ============================================================ 自启动
 def autostart_value():
-    # --boot：告诉启动器/app"这一份是开机自启拉起来的"，app 靠它关掉
-    # "自动弹 UAC 装虚拟声卡"那条路（见 main() 里 auto_ok 的注释）。
-    return f'wscript.exe "{AUTOSTART_VBS}" --silent --boot'
+    command, args = autostart_command(HERE)
+    return f'"{command}" {args}'
 
 
 def autostart_state():
@@ -1632,20 +1633,30 @@ def follow_uninstall_log():
 
 
 def set_autostart(on, on_line=None):
-    """用当前用户的 Run 项：**不需要管理员，所以永远不会弹 UAC**。
-
-    （不用「启动文件夹 + VBS」或计划任务：它们会因为权限/编码各种翻车，
-     而 Run 项在登录时以当前用户身份静默启动，最稳。）
-    """
+    """普通自启用当前用户的 Run 项，关闭时也检查一键优化的计划任务。"""
     import winreg
     key = r"Software\Microsoft\Windows\CurrentVersion\Run"
     try:
-        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, key) as k:
+        if not on and plan_task_exists():
+            scheduler = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"),
+                                     "System32", "schtasks.exe")
+            try:
+                subprocess.run([scheduler, "/delete", "/tn", AUTOSTART_NAME, "/f"],
+                               creationflags=CREATE_NO_WINDOW, capture_output=True, timeout=10)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            if plan_task_exists():
+                return False, i18n.L(
+                    "未能取消计划任务。请在「设置 → 清理 / 卸载」取消开机自启计划任务。",
+                    "Could not disable the scheduled task. Remove the autostart task in Settings → Cleanup.")
+
+        access = winreg.KEY_SET_VALUE | winreg.KEY_QUERY_VALUE
+        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, key, 0, access) as k:
             if on:
-                if not os.path.exists(AUTOSTART_VBS):
-                    return False, i18n.L(f"找不到启动脚本：{AUTOSTART_VBS}",
-                                         f"Launcher script not found: {AUTOSTART_VBS}")
-                val = autostart_value()
+                try:
+                    val = autostart_value()
+                except FileNotFoundError as exc:
+                    return False, i18n.L(f"找不到启动器：{exc}", f"Launcher not found: {exc}")
                 winreg.SetValueEx(k, AUTOSTART_NAME, 0, winreg.REG_SZ, val)
                 got, _ = winreg.QueryValueEx(k, AUTOSTART_NAME)   # 回读校验
                 if got != val:
@@ -1657,9 +1668,9 @@ def set_autostart(on, on_line=None):
                                     "Autostart enabled (current user, no administrator needed)")
             try:
                 winreg.DeleteValue(k, AUTOSTART_NAME)
-                return True, i18n.L("已取消开机自启", "Autostart disabled")
             except FileNotFoundError:
-                return True, i18n.L("本来就没设置", "It was not enabled in the first place")
+                pass
+            return True, i18n.L("已取消开机自启", "Autostart disabled")
     except PermissionError as e:
         return False, i18n.L(f"没有权限写自启项（被安全策略挡了）：{e}",
                              f"No permission to write the autostart entry "
@@ -2839,6 +2850,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"ok": False, "msg": i18n.L(
                     f"重启失败（返回码 {rc}）",
                     f"Restart failed (return code {rc})")})
+            if TRAY:
+                TRAY.close()
             BUS.log(i18n.L(
                 f"正在重启客户端（用 {os.path.basename(exe)} 拉起新实例）…",
                 f"Restarting the client (launching a new instance with "
@@ -2862,6 +2875,8 @@ class Handler(BaseHTTPRequestHandler):
             if not ok and was_running:
                 ROLES.start()
             if ok:
+                if TRAY:
+                    TRAY.close()
                 BUS.log(i18n.L("已请求以管理员身份重启（UAC 只弹这一次，点「是」即可）",
                                "Requested a restart as administrator (this is the only "
                                "UAC prompt — just click “Yes”)"))
@@ -2904,10 +2919,42 @@ class Handler(BaseHTTPRequestHandler):
 
 # ============================================================ 单实例
 def already_running(port):
-    """端口上已经有一个实例在听 —— 那就只开浏览器，不再起第二个进程。"""
-    with socket.socket() as s:
-        s.settimeout(0.6)
-        return s.connect_ex(("127.0.0.1", port)) == 0
+    """识别已在监听的管理页，避免把其他服务误当成现有实例。"""
+    connection = HTTPConnection("127.0.0.1", port, timeout=0.6)
+    try:
+        connection.request("GET", "/api/ping")
+        response = connection.getresponse()
+        server = response.getheader("Server", "").partition(" ")[0]
+        return response.status == 200 and server == Handler.server_version
+    except (OSError, HTTPException):
+        return False
+    finally:
+        connection.close()
+
+
+def open_management_page(url):
+    if sys.platform == "win32" and is_elevated():
+        # Let the desktop shell open the URL without inheriting the client's elevation.
+        powershell = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32",
+                                  "WindowsPowerShell", "v1.0", "powershell.exe")
+        command = ("$ErrorActionPreference='Stop'; $location=$null; $root=$null; $hwnd=0; "
+                   "$windows=(New-Object -ComObject Shell.Application).Windows(); "
+                   "$desktop=$windows.FindWindowSW([ref]$location,[ref]$root,8,[ref]$hwnd,1); "
+                   "$desktop.Document.Application.ShellExecute($env:VIBEMOTE_MANAGEMENT_URL)")
+        try:
+            subprocess.run([powershell, "-NoProfile", "-NonInteractive", "-Command", command],
+                           env=dict(os.environ, VIBEMOTE_MANAGEMENT_URL=url),
+                           creationflags=CREATE_NO_WINDOW, capture_output=True, check=True, timeout=10)
+        except subprocess.CalledProcessError as exc:
+            detail = exc.stderr.decode(errors="replace").strip()
+            BUS.log(f"VibeMote: could not open {url} via Explorer: {detail or exc}")
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            BUS.log(f"VibeMote: could not open {url} via Explorer: {exc}")
+        return
+    try:
+        os.startfile(url)
+    except (AttributeError, OSError):
+        webbrowser.open(url)
 
 
 def port_owners(port):
@@ -3013,7 +3060,7 @@ def _selftest():
     print(f"python: {sys.version.split()[0]}  ({sys.executable})")
     print(f"程序目录: {HERE}")
     print(f"sys.path: {sys.path}")
-    for mod in ("voice", "keys", "profiles", "uninstall", "elevate_setup", "i18n"):
+    for mod in ("voice", "keys", "profiles", "uninstall", "elevate_setup", "i18n", "launcher", "tray"):
         try:
             __import__(mod)
             print(f"  ✓ import {mod}")
@@ -3044,19 +3091,17 @@ def main():
     if args.selftest:
         return _selftest()
 
-    global ROLES
+    global ROLES, TRAY
     cfg = load_config()
     # 语言要在启动任何会说话的东西之前定好（角色备注、启动日志都按它出）
     i18n.load_from_config()
     port = args.port or int(cfg.get("ui_port") or DEFAULT_PORT)
     url = f"http://127.0.0.1:{port}/"
+    show_browser = not (args.silent or args.boot)
 
     if already_running(port) and not args.takeover:
-        if not args.silent:
-            try:
-                os.startfile(url)
-            except Exception:
-                webbrowser.open(url)
+        if show_browser:
+            open_management_page(url)
         return 0
 
     if args.takeover:
@@ -3118,17 +3163,32 @@ def main():
         # 锁被占：多半已经有实例。端口在听就只开浏览器，否则等它起来。
         for _ in range(20):
             if already_running(port):
-                if not args.silent:
-                    try:
-                        os.startfile(url)
-                    except Exception:
-                        webbrowser.open(url)
+                if show_browser:
+                    open_management_page(url)
                 return 0
             time.sleep(0.25)
         BUS.log(i18n.L("已有另一个实例在跑，但界面端口没起来。先关掉旧实例再试。",
                        "Another instance is already running, but its UI port is not up. "
                        "Close the old instance and try again."))
         return 1
+
+    exit_marker = None
+    if sys.platform == "win32":
+        try:
+            exit_marker, logon_stamp = session_exit_marker()
+            if args.boot:
+                try:
+                    with exit_marker.open("rb") as marker:
+                        exited_this_logon = marker.read(len(logon_stamp) + 1) == logon_stamp
+                except FileNotFoundError:
+                    exited_this_logon = False
+                if exited_this_logon:
+                    lock.close()
+                    return 0
+            else:
+                exit_marker.unlink(missing_ok=True)
+        except OSError as exc:
+            BUS.log(f"VibeMote: could not check this logon's tray exit: {exc}")
 
     BUS.log("=" * 58)
     BUS.log(i18n.L("  遥控器客户端 启动", "  VibeMote client starting"))
@@ -3179,8 +3239,8 @@ def main():
     #
     # ⚠ 四个前提，缺一不可：
     #   · `not args.no_start`：构建/自检时不要弹 UAC。
-    #   · ★ `not args.boot`：**开机自启拉起的那一份绝对不能弹**。自启命令是
-    #     `wscript 启动遥控器.vbs --silent --boot` —— 要是这里不看 --boot，
+    #   · ★ `not args.boot`：**开机自启拉起的那一份绝对不能弹**。自启命令带 --silent --boot，
+    #     要是这里不看 --boot，
     #     开机 6 秒后就会凭空冒出一个 UAC，用户根本不在电脑前，而且会变成**每次开机都弹**。
     #   · `d["ok"]`：依赖没装（轻包首启）时 sounddevice 都导不进来，根本判断不了声卡在不在 ——
     #     那种情况走界面上的「全部安装」（它含虚拟声卡这一步）。
@@ -3265,10 +3325,25 @@ def main():
     except OSError:
         pass
 
-    # 「我起来了」标记：启动器（vbs）会先删掉它、启动后再等它出现。
-    # 为什么用文件而不是让 vbs 去 HTTP 探测：vbs 里 CreateObject("MSXML2.XMLHTTP")
-    # 在某些策略/精简系统上会被禁，那样"能跑"也会被判成"启动失败"。
-    # 文件是 FileSystemObject 的事，vbs 本来就在用，没有额外依赖。
+    if sys.platform == "win32":
+        def exit_from_tray():
+            try:
+                if exit_marker is not None:
+                    remember_session_exit(exit_marker, logon_stamp)
+            except OSError as exc:
+                BUS.log(f"VibeMote: could not remember tray exit for this logon: {exc}")
+            finally:
+                httpd.shutdown()
+
+        try:
+            from tray import TrayIcon
+            TRAY = TrayIcon(os.path.join(HERE, "vibemote.ico"),
+                            lambda: open_management_page(url), BUS.log, is_elevated(),
+                            on_exit=exit_from_tray)
+        except (ImportError, OSError, AttributeError) as exc:
+            BUS.log(f"VibeMote: tray initialization failed: {exc}")
+
+    # 启动器用标记里的实际端口与 PID 判断新实例是否就绪。
     try:
         with open(READY, "w", encoding="utf-8") as f:
             f.write(f"{port}\n{os.getpid()}\n")
@@ -3276,17 +3351,18 @@ def main():
         BUS.log(i18n.L(f"（写就绪标记失败，不影响使用：{e}）",
                        f"(Failed to write the ready marker; not fatal: {e})"))
 
-    if not args.silent:
-        try:
-            os.startfile(url)
-        except Exception:
-            webbrowser.open(url)
+    if show_browser:
+        open_management_page(url)
 
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
         BUS.log(i18n.L("收到 Ctrl+C", "Received Ctrl+C"))
     finally:
+        if TRAY:
+            TRAY.close()
+            TRAY = None
+        httpd.server_close()
         if ROLES:
             ROLES.stop(quiet=True)
         try:
@@ -3308,7 +3384,8 @@ class Server(ThreadingHTTPServer):
     """浏览器关页面 / SSE 断线是常态，别把 ConnectionReset 打成一大片红字。"""
 
     daemon_threads = True
-    allow_reuse_address = True
+    # On Windows SO_REUSEADDR can bind over a different process's live listener.
+    allow_reuse_address = os.name != "nt"
     # ★ 并发上限。ThreadingHTTPServer 是**每连接一个线程、且没有上限**：本地这个服务
     #   只要有人（或几个被塞进网页的 <img>/iframe/EventSource）不停开连接，
     #   线程就被耗光，用户看到的界面就"卡死了"。64 条对"一个浏览器 + 偶尔 curl"

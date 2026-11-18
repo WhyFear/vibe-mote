@@ -27,10 +27,13 @@ import winreg
 import xml.sax.saxutils as sx
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+from launcher import autostart_command
+
 LOG = os.path.join(HERE, "elevate_setup.log")
 XML = os.path.join(HERE, "_task.xml")
 TASK_NAME = "VibeMote"
-VBS = os.path.join(HERE, "启动遥控器.vbs")
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 CREATE_NO_WINDOW = 0x08000000
 
@@ -120,7 +123,7 @@ def task_xml(run_level="HighestAvailable"):
     #   "客户端不知什么时候没了、开机自启也没把它拉回来"（任务只在登录那一刻跑一次）。
     #   有了重复，进程若异常退出，最多 5 分钟就会自己回来；已经在跑时新进程看到端口在听
     #   会立刻退出，等于什么都没做（不弹窗、不刷日志）。
-    args = sx.escape(f'"{VBS}" --silent --boot')
+    command, args = map(sx.escape, autostart_command(HERE))
     return f"""<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
@@ -165,7 +168,7 @@ def task_xml(run_level="HighestAvailable"):
   </Settings>
   <Actions Context="Author">
     <Exec>
-      <Command>wscript.exe</Command>
+      <Command>{command}</Command>
       <Arguments>{args}</Arguments>
     </Exec>
   </Actions>
@@ -181,7 +184,7 @@ def looks_like_dev_copy():
     用户看到的是"程序怎么又不对了 / 收音又有问题"。仓库里有这些开发脚本、用户那边没有，
     拿它们当指纹最省事。
     """
-    for name in ("_package.py", "_build_offline.py", "_verify_zips_match_head.py"):
+    for name in ("build_offline.py", "_package.py", "_build_offline.py", "_verify_zips_match_head.py"):
         if os.path.exists(os.path.join(HERE, name)):
             return True
     return False
@@ -196,8 +199,13 @@ def install_task(run_level="HighestAvailable", name=TASK_NAME):
         log("  真要在开发目录里装任务：设环境变量 VIBEMOTE_ALLOW_DEV_TASK=1 再跑。")
         return False
     # 任务定义用 UTF-16 写，schtasks 读 XML 时按声明解码，中文路径不会乱
+    try:
+        task = task_xml(run_level)
+    except FileNotFoundError as exc:
+        log(f"✗ 找不到启动器：{exc}")
+        return False
     with open(XML, "w", encoding="utf-16") as f:
-        f.write(task_xml(run_level))
+        f.write(task)
     rc, out = run(["schtasks", "/create", "/tn", name, "/xml", XML, "/f"])
     head = (out or "").strip().splitlines()
     log(f"计划任务：返回码 {rc}  {' / '.join(head[:2]) if head else ''}")

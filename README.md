@@ -6,7 +6,7 @@
 **按住遥控器说话 → 遥控器麦克风 → 虚拟声卡 → 输入法出字**；14 个按键随便映射，
 **上下=滚轮、左右=切会话、YouTube / NETFLIX = 审批的「同意 / 拒绝」**。
 
-**下载 → 解压 → 双击 `启动遥控器.vbs`**，没有第四步（离线包自带 Python，目标机器不需要装任何东西）。
+**离线包解压后双击 `VibeMote.exe`**。旧包和源码目录可用 `启动遥控器.vbs`。
 
 > ⬇️ **[下载最新版](releases/latest)**
 > · `vibe-mote-offline-v1.zip`（约 61MB，**自带 Python + 完整功能**，解压就能跑 ← 推荐）
@@ -166,9 +166,14 @@ python -m pip download -r requirements-keys.txt -d wheels    :: 可选，约 130
 `vibe-mote-offline-v1.zip`（约 61MB）**自带 Python 运行时 + 已装好的依赖**：
 
 ```
-对方机器上：解压 → 双击「启动遥控器.vbs」→ 直接用
+对方机器上：解压 → 双击 VibeMote.exe → 管理页打开，托盘出现 VibeMote 图标
 （不需要装 Python、不需要联网；按键映射仍要那一次提权，见第五节第 5 小节）
 ```
+
+关闭网页后，可单击托盘图标重新打开。右键菜单提供「打开网页控制台」和「退出」。退出后可手动重开，开机自启从下次登录恢复。
+在网页「设置 → 开机自启」启用后，Windows 登录时显示托盘图标，等点击再打开网页。
+
+开发目录准备好 `runtime/`、`vbcable/` 和 Go 后，运行 `python build_offline.py`，在 `_dist/` 生成 Windows x64 离线 ZIP。
 
 包里装着什么（以及为什么这么大）：
 

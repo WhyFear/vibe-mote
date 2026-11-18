@@ -7,8 +7,8 @@ device for Windows: **hold the remote's voice button and talk → remote microph
 cable → your IME types the text**. 14 buttons are freely remappable —
 **Up/Down = wheel, Left/Right = switch conversation, YouTube / NETFLIX = approval Approve / Deny**.
 
-**Download → unzip → double-click `启动遥控器.vbs`.** There is no fourth step (the offline package
-bundles Python, so the target machine needs nothing installed).
+**Unzip the offline package and double-click `VibeMote.exe`.** Older packages and source checkouts use `启动遥控器.vbs`.
+The offline package bundles Python.
 
 > ⬇️ **[Download the latest release](releases/latest)**
 > · `vibe-mote-offline-v1.zip` (~61MB, **bundles Python + everything** ← recommended)
@@ -171,7 +171,7 @@ The package itself is under 1MB.
 `vibe-mote-offline-v1.zip` (~61MB) **bundles a Python runtime + pre-installed dependencies**:
 
 ```
-On the other machine: unzip → double-click "启动遥控器.vbs" → use it
+On the other machine: unzip and double-click VibeMote.exe to open the console and show the tray icon
 (no Python install, no network; key mapping still needs that one elevation — see section 5.5)
 ```
 
