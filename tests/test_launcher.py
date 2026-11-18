@@ -10,6 +10,9 @@ from unittest.mock import MagicMock, Mock, patch
 from xml.etree import ElementTree
 
 import app
+import app_http
+import app_runtime
+import app_windows
 
 
 class LauncherTests(unittest.TestCase):
@@ -19,12 +22,13 @@ class LauncherTests(unittest.TestCase):
         self.tmp = stack.enter_context(tempfile.TemporaryDirectory(prefix="VibeMote 托盘 "))
         self.directory = Path(self.tmp)
         stack.enter_context(patch.object(app, "HERE", self.tmp))
-        stack.enter_context(patch.object(app, "BUS", Mock()))
+        stack.enter_context(patch.object(app_windows, "HERE", self.tmp))
+        stack.enter_context(patch.object(app.BUS, "log"))
 
     def test_both_autostart_paths_prefer_exe_and_support_legacy_packages(self):
         vbs = self.directory / "启动遥控器.vbs"
         vbs.touch()
-        self.assertEqual(app.autostart_value(), f'"wscript.exe" "{vbs}" --silent --boot')
+        self.assertEqual(app_windows.autostart_value(), f'"wscript.exe" "{vbs}" --silent --boot')
         exe = self.directory / "VibeMote.exe"
         exe.touch()
         expected = f'"{exe}" --silent --boot'
@@ -32,7 +36,7 @@ class LauncherTests(unittest.TestCase):
         registry = MagicMock()
         registry.QueryValueEx.return_value = (expected, registry.REG_SZ)
         with patch.dict("sys.modules", winreg=registry):
-            self.assertTrue(app.set_autostart(True)[0])
+            self.assertTrue(app_windows.set_autostart(True)[0])
             task_xml = runpy.run_path(str(Path(app.__file__).with_name("elevate_setup.py")))["task_xml"]
         registry.SetValueEx.assert_called_once_with(
             registry.CreateKeyEx.return_value.__enter__.return_value, "VibeMote", 0,
@@ -45,13 +49,13 @@ class LauncherTests(unittest.TestCase):
 
     def test_switch_off_waits_for_actual_task_removal(self):
         registry = MagicMock()
-        with patch.dict("sys.modules", winreg=registry), patch.object(app.subprocess, "run") as run:
-            with patch.object(app, "plan_task_exists", side_effect=[True, True]):
-                self.assertFalse(app.set_autostart(False)[0])
+        with patch.dict("sys.modules", winreg=registry), patch.object(app_windows.subprocess, "run") as run:
+            with patch.object(app_windows, "plan_task_exists", side_effect=[True, True]):
+                self.assertFalse(app_windows.set_autostart(False)[0])
             registry.DeleteValue.assert_not_called()
 
-            with patch.object(app, "plan_task_exists", side_effect=[True, False]):
-                self.assertTrue(app.set_autostart(False)[0])
+            with patch.object(app_windows, "plan_task_exists", side_effect=[True, False]):
+                self.assertTrue(app_windows.set_autostart(False)[0])
             for call in run.call_args_list:
                 self.assertEqual(call.args[0][1:], ["/delete", "/tn", "VibeMote", "/f"])
             self.assertEqual(run.call_count, 2)
@@ -76,6 +80,32 @@ class LauncherTests(unittest.TestCase):
                 with app.Server(listener.getsockname(), app.Handler):
                     pass
 
+    def test_http_restart_only_closes_tray_after_successful_launch(self):
+        for action in ("restart-app", "elevate"):
+            for succeeds in (False, True):
+                with self.subTest(action=action, succeeds=succeeds), ExitStack() as stack:
+                    roles, tray = Mock(running=True), Mock()
+                    roles.stop.return_value = (True, "")
+                    stack.enter_context(patch.multiple(app_runtime, ROLES=roles, TRAY=tray))
+                    stack.enter_context(patch.object(app_http.threading, "Thread"))
+                    stack.enter_context(patch.object(app_windows, "best_pythonw", return_value="pythonw.exe"))
+                    stack.enter_context(patch.object(app_windows, "is_elevated", return_value=False))
+                    stack.enter_context(patch.object(app_windows, "relaunch_elevated",
+                                                     return_value=(succeeds, "")))
+                    shell = SimpleNamespace(ShellExecuteW=Mock(return_value=33 if succeeds else 31))
+                    stack.enter_context(patch("ctypes.windll", SimpleNamespace(shell32=shell), create=True))
+                    handler = Mock()
+                    app.Handler._action(handler, {"action": action})
+
+                    self.assertIs(handler._json.call_args.args[0]["ok"], succeeds)
+                    roles.stop.assert_called_once_with(quiet=True)
+                    if succeeds:
+                        tray.close.assert_called_once_with()
+                        roles.start.assert_not_called()
+                    else:
+                        tray.close.assert_not_called()
+                        roles.start.assert_called_once_with()
+
     def test_manual_and_logon_startup_use_the_same_tray(self):
         url = "http://127.0.0.1:17878/"
         marker = self.directory / "exit-session"
@@ -92,7 +122,7 @@ class LauncherTests(unittest.TestCase):
                 values = dict(
                     sys=SimpleNamespace(platform="win32"),
                     READY=str(self.directory / "ready"), RUNSTATE=str(self.directory / "runstate"),
-                    ROLES=None, TRAY=None, Server=Mock(), Roles=Mock(), _utf8_console=Mock(),
+                    Server=Mock(), Roles=Mock(), _utf8_console=Mock(),
                     already_running=Mock(return_value=False), take_lock=Mock(),
                     load_config=Mock(return_value={"ui_port": 17878}),
                     deps_state=Mock(return_value={"ok": True}),
@@ -103,6 +133,7 @@ class LauncherTests(unittest.TestCase):
                 for name, value in values.items():
                     stack.enter_context(patch.object(app, name, value))
                 stack.enter_context(patch.object(app.i18n, "load_from_config"))
+                stack.enter_context(patch.multiple(app_runtime, ROLES=None, TRAY=None))
 
                 def serve():
                     self.assertEqual(app.open_management_page.call_count, int(automatic))

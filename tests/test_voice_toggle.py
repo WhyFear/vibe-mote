@@ -222,8 +222,8 @@ class VoiceToggleConfigTest(unittest.TestCase):
         self.assertEqual(voice.mode, "toggle")
         self.assertFalse(voice.ok)
 
-    @patch("app.os.replace")
-    @patch("app.open", mock_open(), create=True)
+    @patch("app_config.os.replace")
+    @patch("app_config.open", mock_open(), create=True)
     def test_legacy_mapping_preserves_existing_toggle_mode(self, _replace):
         from app import save_config
 

@@ -8,11 +8,15 @@ import tempfile
 from zipfile import ZIP_DEFLATED, ZipFile
 
 from app import APP_VERSION, CABLE_PACK_FILES
+from app_http import WEB_CONTENT_TYPES
 
 ROOT = Path(__file__).resolve().parent
 APP_FILES = (
-    "app.py", "elevate_setup.py", "i18n.py", "keys.py", "launcher.py", "profiles.py",
-    "tray.py", "uninstall.py", "voice.py", "tap.js", "vibemote.ico", "web/index.html",
+    "app.py", "app_config.py", "app_diagnostics.py", "app_events.py", "app_http.py",
+    "app_install.py", "app_runtime.py", "app_windows.py",
+    "elevate_setup.py", "i18n.py", "keys.py", "launcher.py", "profiles.py", "tray.py",
+    "uninstall.py", "uninstall_cable.py", "uninstall_helpers.py", "voice.py", "voice_audio.py",
+    "tap.js", "vibemote.ico",
     "requirements.txt", "requirements-keys.txt", "启动遥控器.vbs", "说明.md", "说明.en.md",
     "README.md", "README.en.md", "LICENSE", "THIRD-PARTY-NOTICES.md",
 )
@@ -25,7 +29,8 @@ RUNTIME_REQUIRED = (
 
 def build(output):
     files = APP_FILES + tuple(f"vbcable/{name}" for name in CABLE_PACK_FILES)
-    required = files + tuple(f"runtime/{name}" for name in RUNTIME_REQUIRED)
+    required = files + tuple(f"web{path}" for path in WEB_CONTENT_TYPES)
+    required += tuple(f"runtime/{name}" for name in RUNTIME_REQUIRED)
     missing = [name for name in required if not (ROOT / name).is_file()]
     if missing:
         raise FileNotFoundError("Offline bundle is incomplete: " + ", ".join(missing))
@@ -51,6 +56,9 @@ def build(output):
                     archive.writestr(name, data.encode("ascii"))
                 else:
                     archive.write(source, name)
+            for source in sorted((ROOT / "web").rglob("*")):
+                if source.is_file():
+                    archive.write(source, source.relative_to(ROOT).as_posix())
             for source in sorted((ROOT / "runtime").rglob("*")):
                 path = source.relative_to(ROOT)
                 if source.is_file() and "__pycache__" not in path.parts and source.suffix != ".pyc":

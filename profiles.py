@@ -36,7 +36,7 @@ def _c(v, *mods):
 def _wheel(direction):
     """上/下 = 滚轮，而且是**按住不放连续滚**（轻点滚一格，按住一直滚）。
 
-    跟出厂默认保持一致（app.py 的 RECOMMENDED 也是 holdmouse）：
+    跟出厂默认保持一致（app_config.py 的 RECOMMENDED 也是 holdmouse）：
     不然"一键套预设"会把默认那个更好用的行为换回"按一下只滚一格"。
     """
     return {"type": "holdmouse", "value": direction, "mods": [], "text": ""}
