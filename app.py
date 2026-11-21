@@ -3,9 +3,8 @@
 
 设计上的三条硬规矩（都是为了「不弹黑框」和「好维护」）：
 
-  1. **只有一个进程**。语音和按键都在本进程的线程里跑，不 Popen 任何子进程，
-     所以不可能冒出控制台窗口。唯一会起子进程的地方是「安装依赖」（pip），
-     那里显式加了 CREATE_NO_WINDOW。
+  1. **只有一个客户端进程**。语音和按键在本进程的线程里跑；豆包点按的
+     状态查询、停止接口使用有超时的临时辅助进程，和安装依赖一样显式隐藏窗口。
   2. **界面只监听 127.0.0.1**。既安全，又不会触发 Windows 防火墙弹窗
      （监听 0.0.0.0 才会弹，而且弹了还会反复弹）。
   3. **配置以后端 config.json 为准**。前端不许用 localStorage 缓存配置再推回来
@@ -221,7 +220,7 @@ def _selftest():
     print(f"python: {sys.version.split()[0]}  ({sys.executable})")
     print(f"程序目录: {HERE}")
     print(f"sys.path: {sys.path}")
-    for mod in ("voice", "keys", "profiles", "uninstall", "elevate_setup", "i18n", "launcher", "tray"):
+    for mod in ("voice", "keys", "doubao", "doubao_toggle", "voice_capture", "profiles", "uninstall", "elevate_setup", "i18n", "launcher", "tray"):
         try:
             __import__(mod)
             print(f"  ✓ import {mod}")

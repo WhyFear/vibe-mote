@@ -63,7 +63,7 @@ and mappings can be exported / imported.
 
 - ✅ **No drivers installed** (no virtual HID, no kernel filter driver, doesn't touch HidHide)
 - ✅ **The voice part needs no administrator privileges.** Key mapping (optional) needs **one** elevation — Frida has to inject into the Bluetooth HID driver host and register a temporary helper service; after clicking "**One-click optimization**" a highest-privilege scheduled task does it for you, **and it never prompts again**. The other prompt is installing the virtual audio cable (that is its own installer's requirement). Details in section 5.5 below
-- ✅ **No console windows flash**: single process, launched with the window hidden throughout, and nothing flashes on autostart either
+- ✅ **No console windows flash**: one client process, with temporary helpers and startup windows hidden, and nothing flashes on autostart either
 - ✅ **No test mode, no disabling Secure Boot, no system file changes**
 - ✅ **The UI only listens on `127.0.0.1`**, so it never triggers a firewall prompt
 - ✅ **Very little code**: 9 source files, **only 3 third-party dependencies** (not even numpy is needed)
@@ -96,7 +96,31 @@ and mappings can be exported / imported.
 |---|---|---|
 | `frida` | ≥17.18 <18 | **Required for key mapping** (~130MB): injects into the Bluetooth driver host to read HID reports. Installed into the bundled `.venv`, exits as soon as it is done |
 
-> **Everything works fine without frida** — the voice button uses the ATVV channel and does not depend on it. Only the D-pad/OK mappings are unavailable.
+Experimental Doubao support is limited to **Windows x64, 1.0.0.23**. Select Doubao under
+Voice → IME preset and save, or apply a Doubao profile. Set its own hold shortcut to Right Alt
+and microphone to `CABLE Output`. It requires frida from `requirements-keys.txt` and hooks
+`ImeService.exe` only after explicit selection, checking both SHA-256 and callback bytes.
+Hold mode has passed user device testing. Experimental toggle is available by choosing
+“Press to toggle” on the Voice page and saving. The UI reads Doubao's own hands-free
+shortcut (Right Alt or Right Alt+Space); it does not change Doubao settings. A mismatch
+refuses startup and asks you to select toggle again and save. Press and release the remote voice
+button, speak after Doubao starts listening, then press again to submit. Sessions last up to
+5 minutes; the 55-second stream refresh can still briefly drop audio. The software test button
+remains disabled for Doubao.
+
+Toggle refuses an existing capture, then binds the newly active Core Audio session and adapter
+connection. Disconnect, configuration changes and shutdown finish only that bound capture.
+Metadata reads and the one stop request use hidden helper processes with a 2-second timeout;
+unknown results are never retried. Finish in Doubao manually if ownership or stopping is unknown.
+The global stop RPC cannot atomically check a capture identity, and audio session identities
+may be reused: snapshot checks cannot eliminate a race with a newly started capture. Avoid
+interleaving keyboard dictation during remote dictation. User device testing confirmed that toggle keeps listening and the second press submits text. Streams beyond 55 seconds still need validation.
+The adapter does not launch, switch, or change the configuration of Doubao. Using it while another IME is active also requires
+on-device validation of Doubao's global voice setting. Disconnecting releases the owned key;
+changing presets or stopping also detaches the hook. The adapter independently implements the
+mechanism using build facts published in [Remote Mic v1.0.106](https://github.com/ZSTDJan/windows-remote-mic-app/blob/v1.0.106/apps/windows/rc003/src/ovb_rc003/doubao_rpc.py).
+
+> Ordinary voice shortcuts use ATVV and do not need frida. Key mapping and the experimental Doubao adapter require it.
 > Installing frida triggers one UAC prompt on first attach (Frida installs a helper for itself); after running this project's "one-click optimization",
 > autostart switches to a highest-privilege scheduled task, and **it never prompts again**.
 

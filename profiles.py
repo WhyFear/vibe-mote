@@ -201,13 +201,13 @@ IMES = {
     },
     "doubao": {
         "name": i18n.pair("豆包输入法", "Doubao IME"),
-        "spec": {"mode": "hold", "key": "RALT", "mods": []},
-        "status": "no",
-        "note": i18n.pair("按住右 Alt。⚠ 已知不行：豆包会拦程序注入的按键"
-                         "（要挂进它的进程里抹掉注入标记，本程序不做这种事）。",
-                         "Hold Right Alt. ⚠ Known not to work: Doubao blocks injected "
-                         "keystrokes (getting around it would mean hooking its process "
-                         "to wipe the injection flag — this program does not do that)."),
+        "spec": {"mode": "hold", "key": "RALT", "mods": [], "provider": "doubao"},
+        "status": "try",
+        "note": i18n.pair("仅豆包 1.0.0.23，需要 frida。按住模式已实测；"
+                         "可在语音页改为实验性「点按开关」，自动读取豆包的右 Alt 或右 Alt+空格免按键。",
+                         "Doubao 1.0.0.23 and frida required. Hold mode is device-tested. "
+                         "Experimental toggle on the Voice page reads Doubao's native "
+                         "Right Alt or Right Alt+Space shortcut."),
     },
     "custom": {
         "name": i18n.pair("自定义（不动现有语音设置）", "Custom (leave the voice settings alone)"),

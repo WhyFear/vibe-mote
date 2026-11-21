@@ -98,6 +98,8 @@ class Roles:
                 if self.voice.is_alive():
                     return False, i18n.L("语音连接仍在关闭，请稍后重试",
                                          "Voice is still shutting down; retry in a moment")
+                if not self.voice.voice.close():
+                    return False, self.voice.voice.error
                 self.voice = None
             if self.voice is None:
                 import voice as voice_mod
@@ -172,6 +174,8 @@ class Roles:
                 if self.voice.is_alive():
                     return False, i18n.L("语音连接仍在关闭，请稍后重试",
                                          "Voice is still shutting down; retry in a moment")
+                if not self.voice.voice.close():
+                    return False, self.voice.voice.error
                 self.voice = None
             if self.keytap:
                 self.keytap.stop()
@@ -241,9 +245,9 @@ def state_snapshot(cfg, roles=None):
             "mode": (cfg.get("voice") or {}).get("mode", "hold"),
             "key": (cfg.get("voice") or {}).get("key", "RALT"),
             "mods": (cfg.get("voice") or {}).get("mods", []),
-            "ready": bool(v and v.voice.ok),
+            "ready": bool(v and v.voice.ready),
             "connected": bool(v and v.connected),
-            "note": (v.note if v else i18n.L("未启动", "Not started")),
+            "note": ((v.voice.error or v.note) if v else i18n.L("未启动", "Not started")),
         },
         "keys": {
             "ready": bool(k and k.ready),

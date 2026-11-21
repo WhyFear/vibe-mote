@@ -104,6 +104,10 @@ def save_config(cfg):
     clean["voice"] = {"mode": mode if mode in ("tap", "toggle") else "hold",
                       "key": str(v.get("key") or "RALT"),
                       "mods": [str(x).upper() for x in (v.get("mods") or [])]}
+    if v.get("provider") == "doubao":
+        clean["voice"]["provider"] = "doubao"
+    elif v.get("provider"):
+        raise ValueError("Unknown voice provider")
     a = cfg.get("audio") or {}
     clean["audio"] = {"gain": float(a.get("gain", 4.0)),
                       "agc": bool(a.get("agc", True)),
@@ -131,6 +135,8 @@ def save_config(cfg):
     if voice_alias:
         if mode == "toggle":
             voice_alias["mode"] = mode
+        if clean["voice"].get("provider"):
+            voice_alias["provider"] = clean["voice"]["provider"]
         clean["voice"] = voice_alias
     # ★ 原子写：读的人不会读到半个文件。两处细节别改回去：
     #   · 临时文件名带 pid —— i18n.save_to_config() 也写 config.json，

@@ -14,6 +14,7 @@ ROOT = Path(__file__).resolve().parent
 APP_FILES = (
     "app.py", "app_config.py", "app_diagnostics.py", "app_events.py", "app_http.py",
     "app_install.py", "app_runtime.py", "app_windows.py",
+    "doubao.py", "doubao_toggle.py", "voice_capture.py",
     "elevate_setup.py", "i18n.py", "keys.py", "launcher.py", "profiles.py", "tray.py",
     "uninstall.py", "uninstall_cable.py", "uninstall_helpers.py", "voice.py", "voice_audio.py",
     "tap.js", "vibemote.ico",

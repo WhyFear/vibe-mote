@@ -105,7 +105,7 @@ var VOICE_PRESETS = {
   sogou: { mode: 'hold', key: 'RCTRL', mods: [], tip: '' },
   wechat: { mode: 'hold', key: 'LWIN', mods: ['CTRL', 'LWIN'], tip: '' },
   win: { mode: 'tap', key: 'H', mods: ['LWIN'], tip: '' },
-  doubao: { mode: 'hold', key: 'RALT', mods: [], tip: 'voice.tip.doubao' },
+  doubao: { mode: 'hold', key: 'RALT', mods: [], provider: 'doubao', tip: 'voice.tip.doubao' },
   custom: null
 };
 
@@ -243,6 +243,12 @@ function renderVoiceTip() {
   var p = sel ? VOICE_PRESETS[sel.value] : null;
   tip.textContent = (p && p.tip) ? t(p.tip) : '';
   $('#voiceToggleHint').hidden = $('#voiceMode').value !== 'toggle';
+  var doubao = config && config.voice.provider === 'doubao';
+  $('#voiceToggleHint').textContent = t(doubao ? 'voice.doubaoToggleHint' : 'voice.toggleHint');
+  Array.from($('#voiceMode').options).forEach(function (option) {
+    option.disabled = doubao && option.value === 'tap';
+  });
+  $('#btnTestVoice').disabled = !!doubao;
 }
 
 /* ==================== 映射编辑面板 ==================== */
@@ -468,7 +474,8 @@ function normalizeConfig(r) {
     voice: {
       mode: (r.voice && r.voice.mode) || 'hold',
       key: (r.voice && r.voice.key) || '',
-      mods: (r.voice && Array.isArray(r.voice.mods)) ? r.voice.mods.slice() : []
+      mods: (r.voice && Array.isArray(r.voice.mods)) ? r.voice.mods.slice() : [],
+      provider: (r.voice && r.voice.provider === 'doubao') ? 'doubao' : undefined
     },
     audio: {
       gain: (r.audio && typeof r.audio.gain === 'number') ? r.audio.gain : 4.0,
@@ -487,6 +494,8 @@ function renderConfigAll() {
   if (document.activeElement !== $('#voiceMode')) $('#voiceMode').value = config.voice.mode || 'hold';
   if (document.activeElement !== $('#voiceKey')) $('#voiceKey').value = config.voice.key || '';
   buildMods($('#voiceMods'), config.voice.mods);
+  if (config.voice.provider === 'doubao') $('#voicePreset').value = 'doubao';
+  else if ($('#voicePreset').value === 'doubao') $('#voicePreset').value = '';
   renderVoiceTip();
   // 设置页
   if (document.activeElement !== $('#remoteAddr')) $('#remoteAddr').value = config.remote_addr || '';
@@ -585,7 +594,8 @@ function importConfig(file) {
       config.voice = {
         mode: obj.voice.mode || 'hold',
         key: obj.voice.key || '',
-        mods: Array.isArray(obj.voice.mods) ? obj.voice.mods.slice() : []
+        mods: Array.isArray(obj.voice.mods) ? obj.voice.mods.slice() : [],
+        provider: obj.voice.provider === 'doubao' ? 'doubao' : undefined
       };
     }
     if (obj.keys && typeof obj.keys === 'object') {
@@ -794,9 +804,29 @@ function bindMappingUI(doAction, loadState) {
 
   // 语音页
   bindCapture($('#voiceCapture'), $('#voiceKey'), $('#voiceCaptureHint'), function () { return false; });
-  $('#voiceMode').addEventListener('change', renderVoiceTip);
+  $('#voiceMode').addEventListener('change', function () {
+    if (config && config.voice.provider === 'doubao') {
+      var toggle = $('#voiceMode').value === 'toggle';
+      if (toggle) {
+        $('#btnSaveVoice').disabled = true;
+        renderVoiceTip();
+        return api('/api/doubao-shortcut').then(function (r) {
+          if (!r.ok) throw new Error(r.msg);
+          if (config.voice.provider === 'doubao' && $('#voiceMode').value === 'toggle') {
+            $('#voiceKey').value = r.voice.key;
+            buildMods($('#voiceMods'), r.voice.mods);
+          }
+        }).catch(function (e) { toast(e.message, true); })
+          .finally(function () { $('#btnSaveVoice').disabled = false; });
+      }
+      $('#voiceKey').value = 'RALT';
+      buildMods($('#voiceMods'), []);
+    }
+    renderVoiceTip();
+  });
   $('#voicePreset').addEventListener('change', function (e) {
     var p = VOICE_PRESETS[e.target.value];
+    if (config) config.voice.provider = p ? p.provider : undefined;
     if (p) {
       $('#voiceMode').value = p.mode;
       $('#voiceKey').value = p.key;
@@ -809,7 +839,8 @@ function bindMappingUI(doAction, loadState) {
     config.voice = {
       mode: $('#voiceMode').value,
       key: ($('#voiceKey').value || '').trim().toUpperCase(),
-      mods: readMods($('#voiceMods'))
+      mods: readMods($('#voiceMods')),
+      provider: config.voice.provider
     };
     delete config.keys.voice;
     saveConfig().then(function () { renderConfigAll(); });

@@ -375,7 +375,7 @@
           </div>
           <div class="hint" data-i18n-html="set.micCheckHint">「<b>麦克风自检</b>」读一秒<b>系统默认输入设备</b>并报峰值：读数是 0 就说明「系统这边就没有声音进来」（多半是默认录音设备被设成了 <code>CABLE Output</code>、设备被静音、隐私设置没开、或音频驱动卡死）—— 跟本程序无关。</div>
           <div class="hint" data-i18n-html="set.keysCheckHint">「<b>按键映射自检</b>」用法：先连按几下遥控器方向键，再点它 —— 日志里会写明钩子读到几次、报文多长、收到几条，用来分清「挂错了宿主」还是「这支遥控器报文格式不同」。<b>公司电脑上按键映射用不了，通常是杀软/EDR 拦了注入：请 IT 把程序目录加进白名单</b>（语音不受影响）。</div>
-          <div class="hint" data-i18n-html="set.keysRiskHtml">⚠ 「安装按键映射依赖」会装入 frida，并往系统的蓝牙 HID 驱动宿主里<b>注入</b>一个模块：需要一次管理员权限，可能被杀软误报/隔离，少数带内核反作弊的游戏可能起不来。<b>只要语音就不要装这一项。</b></div>
+          <div class="hint" data-i18n-html="set.keysRiskHtml">⚠ 「安装按键映射依赖」会装入 frida，并往系统的蓝牙 HID 驱动宿主里<b>注入</b>一个模块：需要一次管理员权限，可能被杀软误报/隔离，少数带内核反作弊的游戏可能起不来。<b>普通语音无需此项；豆包实验性适配需要它。</b></div>
           <div class="hint" data-i18n="set.resetBtHint">遥控器「按键有用、但语音连不上」时用一次：BLE 只接受一个连接，系统有时会把它攥住不放，这一下等于帮你把蓝牙开关关开一次（要一次管理员）。</div>
           <div class="result" id="checkBox" hidden></div>
           <div class="result" id="installBox2" hidden></div>

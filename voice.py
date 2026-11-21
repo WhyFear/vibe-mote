@@ -91,6 +91,84 @@ class VoiceKey:
         self.ok = parsed is not None
         self.mode, self.mods, self.key = parsed or (self.spec.get("mode") or "hold", [], 0)
         self.down = False
+        self.bridge = None
+        self.toggle = None
+        self._pulse_keys = []
+        self._shortcut_valid = True
+        self._error = ""
+        if self.spec.get("provider") == "doubao":
+            from doubao import DoubaoBridge
+            self.bridge = DoubaoBridge(handsfree=self.mode == "toggle")
+            if self.mode == "toggle":
+                from doubao_toggle import DoubaoToggle
+                self.toggle = DoubaoToggle(self.bridge)
+            hold = self.mode == "hold" and self.key == keys.VK["RALT"] and not self.spec.get("mods")
+            toggle = self.mode == "toggle" and (
+                (self.key == keys.VK["RALT"] and not self.spec.get("mods")) or
+                (self.key == keys.VK["SPACE"] and self.mods == [keys.VK["RALT"]]
+                 and len(self.spec.get("mods") or []) == 1))
+            if not (hold or toggle):
+                self.ok = False
+                self._error = i18n.L("豆包按住模式用右 Alt，点按开关须匹配其右 Alt 或右 Alt+空格",
+                                     "Doubao requires hold Right Alt; toggle must match Right Alt or Right Alt+Space")
+
+    @property
+    def ready(self):
+        return (self.ok and self._shortcut_valid and not self._pulse_keys and (self.bridge is None or self.bridge.ready)
+                and (self.toggle is None or self.toggle.ready))
+
+    @property
+    def error(self):
+        if self._error:
+            return self._error
+        if self.toggle and self.toggle.error:
+            return self.toggle.error
+        if self.bridge and not self.bridge.ready:
+            return self.bridge.error or i18n.L("豆包适配未就绪", "Doubao adapter not ready")
+        return ""
+
+    def prepare(self):
+        if not self.ok:
+            return False
+        if self.toggle:
+            from doubao_toggle import read_toggle_shortcut
+            try:
+                native = read_toggle_shortcut()
+                native_mods = [keys.vk_of(m) for m in native["mods"]]
+                self._shortcut_valid = self.key == keys.vk_of(native["key"]) and self.mods == native_mods
+                if not self._shortcut_valid:
+                    shortcut = "+".join(native["mods"] + [native["key"]])
+                    self._error = i18n.L(f"豆包免按快捷键实际为 {shortcut}，请在语音页重新选择点按开关并保存",
+                                         f"Doubao uses {shortcut}; select toggle again on the Voice page and save")
+                    return False
+                self._error = ""
+            except Exception as exc:
+                self._shortcut_valid = False
+                self._error = str(exc)
+                return False
+        return (self.ok and (self.bridge is None or self.bridge.prepare())
+                and (self.toggle is None or self.toggle.prepare()))
+
+    def pulse_doubao(self):
+        """Pulse the configured native shortcut, releasing only this attempt's keys."""
+        shortcut = self.mods + [self.key]
+        if not self.ready or self._pulse_keys or any(keys.key_is_down(vk) for vk in shortcut):
+            self._error = i18n.L(f"请先松开 {self.label}", f"Release {self.label} first")
+            return False
+        delivered = True
+        try:
+            for vk in shortcut:
+                if not keys.key_down(vk, extra_info=self.bridge.marker):
+                    delivered = False
+                    break
+                self._pulse_keys.append(vk)
+        finally:
+            released = self.release()
+        if delivered and released:
+            self._error = ""
+        elif not self._error:
+            self._error = i18n.L("豆包启动快捷键发送失败", "Doubao start shortcut failed")
+        return delivered and released
 
     @property
     def label(self):
@@ -99,22 +177,69 @@ class VoiceKey:
 
     def press(self):
         if not self.ok or self.down:
-            return
+            return False
+        if self.bridge:
+            if self.mode != "hold":
+                return False
+            if not self.ready:
+                return False
+            if keys.key_is_down(self.key):
+                self._error = i18n.L("请先松开键盘上的右 Alt", "Release the physical Right Alt first")
+                return False
+            self.down = keys.key_down(self.key, extra_info=self.bridge.marker)
+            self._error = "" if self.down else i18n.L("语音键按下失败", "Voice key-down failed")
+            return self.down
         self.down = True
         for m in self.mods:
             keys.key_down(m)
         keys.key_down(self.key)
+        return True
 
     def release(self):
+        if self._pulse_keys:
+            for vk in tuple(reversed(self._pulse_keys)):
+                if keys.key_up(vk, extra_info=self.bridge.marker):
+                    self._pulse_keys.remove(vk)
+            if self._pulse_keys:
+                self._error = i18n.L("豆包快捷键释放失败，请重试停止客户端",
+                                     "Doubao shortcut release failed; retry stopping the client")
+                return False
+            self._error = ""
         if not self.ok or not self.down:
-            return
+            return True
+        if self.bridge:
+            if not keys.key_up(self.key, extra_info=self.bridge.marker):
+                self._error = i18n.L("右 Alt 释放失败，请重试停止客户端",
+                                     "Right Alt release failed; retry stopping the client")
+                return False
+            self.down = False
+            self._error = ""
+            return True
         self.down = False
         keys.key_up(self.key)
         for m in reversed(self.mods):
             keys.key_up(m)
+        return True
+
+    def close(self):
+        for _ in range(3):
+            if self.release():
+                break
+            time.sleep(0.05)
+        else:
+            return False
+        if self.bridge:
+            if self.toggle and not self.toggle.close():
+                return False
+            try:
+                self.bridge.close()
+            except Exception as exc:
+                self._error = i18n.L(f"豆包适配清理失败：{exc}", f"Doubao adapter cleanup failed: {exc}")
+                return False
+        return True
 
     def tap(self):
-        if not self.ok:
+        if not self.ok or self.bridge:
             return False
         pressed = [keys.key_down(vk) for vk in [*self.mods, self.key]]
         keys.key_up(self.key)
@@ -124,7 +249,7 @@ class VoiceKey:
 
     def clear_stuck(self):
         """启动时补一次抬起：上次进程在「按住」期间被杀，键会一直处于按下态。"""
-        if not self.ok:
+        if not self.ok or self.bridge:
             return False
         vks = self.mods + [self.key]
         if not any(keys.key_is_down(v) for v in vks):
@@ -167,6 +292,8 @@ class ToggleSession:
         self.sync = None
         self.started_at = None
         self.shortcut_sent = False
+        self.start_task = None
+        self.start_checked = False
         self.audio_due = self.extend_due = self.refresh_due = 0.0
         self.open_pending = False
         self.close_pending = set()
@@ -293,7 +420,7 @@ class ToggleSession:
         if codec != 0x02 or not self.role.sink or not self.role.sink.alive:
             self.finish(i18n.L("点按不可用：16 kHz 音频出口未就绪",
                                "Toggle unavailable: 16 kHz audio output is not ready"))
-        elif self.key.ok:
+        elif self.key.ready:
             self.phase = "holding"
             self.started_at = self.now()
             self.audio_due = self.started_at + self.AUDIO_TIMEOUT
@@ -306,7 +433,7 @@ class ToggleSession:
             self.role._emit("key", {"id": "voice", "down": True})
             self.note(i18n.L("正在接通遥控器音频…", "Opening remote audio…"))
         else:
-            self.finish(i18n.L("语音快捷键无效", "Invalid voice shortcut"))
+            self.finish(self.key.error or i18n.L("语音快捷键无效", "Invalid voice shortcut"))
 
     def reopen_stream(self, deadline):
         self.stream_id = self.sync = None
@@ -377,11 +504,18 @@ class ToggleSession:
             if not self.shortcut_sent:
                 if not self.can_start():
                     return
-                if not self.key.tap():
-                    self.finish(i18n.L("语音快捷键发送失败", "Could not send the voice shortcut"))
-                    return
+                if self.key.toggle:
+                    self.start_checked = False
+                    self.start_task = asyncio.create_task(self.key.toggle.begin(
+                        self.key.pulse_doubao,
+                        lambda: self.can_start() and self.phase != "closing"))
+                    self.note(i18n.L("正在启动豆包听写…", "Starting Doubao dictation…"))
+                else:
+                    if not self.key.tap():
+                        self.finish(i18n.L("语音快捷键发送失败", "Could not send the voice shortcut"))
+                        return
+                    self.note(i18n.L("点按收音中 · 再按一次结束", "Listening · press again to finish"))
                 self.shortcut_sent = True
-                self.note(i18n.L("点按收音中 · 再按一次结束", "Listening · press again to finish"))
             self.phase = "streaming"
             self.extend_due = now + self.KEEPALIVE
             self.refresh_due = now + self.STREAM_REFRESH
@@ -407,14 +541,30 @@ class ToggleSession:
         self.finish_note = note
         self.wake.set()
 
-    def complete(self):
+    async def complete(self):
         if self.started_at is not None:
-            self.started_at = None
             if self.shortcut_sent:
-                self.shortcut_sent = False
-                if not self.key.tap():
+                if self.key.toggle:
+                    if self.start_task:
+                        try:
+                            await asyncio.shield(self.start_task)
+                        except asyncio.CancelledError:
+                            if not self.start_task.cancelled():
+                                await self.start_task
+                    stopped = await self.key.toggle.finish()
+                    for _ in range(3):
+                        if self.key.release():
+                            break
+                        await asyncio.sleep(0.05)
+                    else:
+                        stopped = False
+                else:
+                    stopped = self.key.tap()
+                if not stopped:
                     self.role._log("语音：点按结束快捷键发送失败")
-                    self.finish_note += i18n.L(" · 结束快捷键发送失败", " · Stop shortcut failed")
+                    self.finish_note += " · " + (self.key.error or i18n.L("结束快捷键发送失败", "Stop shortcut failed"))
+                self.shortcut_sent = False
+            self.started_at = None
             self.role._active = False
             self.role._emit("key", {"id": "voice", "down": False})
         self.phase = "idle"
@@ -425,6 +575,15 @@ class ToggleSession:
 
     async def poll(self):
         now = self.now()
+        if self.start_task and self.start_task.done() and not self.start_checked:
+            self.start_checked = True
+            if self.start_task.cancelled() or not self.start_task.result():
+                self.finish(self.key.error or i18n.L("豆包启动已取消", "Doubao startup cancelled"))
+            elif self.phase != "closing":
+                self.note(i18n.L("点按收音中 · 再按一次结束", "Listening · press again to finish"))
+        if (self.key.toggle and self.start_checked and self.shortcut_sent and self.phase != "closing"
+                and not await self.key.toggle.observe()):
+            self.finish(self.key.error or i18n.L("豆包录音已结束", "Doubao capture ended"))
         if self.caps_due is not None and now >= self.caps_due:
             self.capable = False
             self.caps_due = self.pending_press = None
@@ -454,7 +613,7 @@ class ToggleSession:
                     self.reconnect = True
                     self.finish_note += i18n.L(" · 遥控器未确认关麦，重连",
                                                " · Mic close unconfirmed, reconnecting")
-                self.complete()
+                await self.complete()
         elif self.phase == "opening" and self.open_pending:
             self.open_pending = False
             await self.write_in_session(b"\x0c\x00")
@@ -496,7 +655,7 @@ class ToggleSession:
                     await self.wait()
         finally:
             if self.started_at is not None:
-                self.complete()
+                await self.complete()
 
 
 # ============================================================ 语音角色
@@ -572,10 +731,26 @@ class VoiceRole(threading.Thread):
         if spec:
             self.voice_spec = dict(spec)
 
-    def _apply_voice_spec(self):
+    async def _apply_voice_spec(self):
         if self.voice_spec != self.voice.spec:
-            self.voice.release()
+            if not await asyncio.to_thread(self.voice.close):
+                raise RuntimeError(self.voice.error)
             self.voice = VoiceKey(self.voice_spec)
+
+    async def _prepare_voice_key(self):
+        key = self.voice
+        if not key.bridge:
+            return
+        if key.toggle and self._toggle and self._toggle.started_at is not None:
+            return
+        previous = key.error
+        if key._pulse_keys or (key.down and (not self._active or not key.ready)):
+            key.release()
+        if not key.down and not key._pulse_keys:
+            await asyncio.to_thread(key.prepare)
+        if key.error != previous:
+            self._log(key.error or i18n.L("豆包适配就绪", "Doubao adapter ready"))
+            self._emit("status", {"connected": self.connected, "note": key.error or self.note})
 
     # ---------- 线程主体 ----------
     def run(self):
@@ -593,7 +768,7 @@ class VoiceRole(threading.Thread):
                                                  f"Voice thread exited: {e}")})
 
     async def _main(self):
-        self._apply_voice_spec()
+        await self._apply_voice_spec()
         if self.voice.clear_stuck():
             self._log("语音键：清掉上次残留的按下状态")
 
@@ -617,7 +792,8 @@ class VoiceRole(threading.Thread):
             if self.sink:
                 self.sink.stop()
                 self.sink = None
-            self.voice.release()
+            if not await asyncio.to_thread(self.voice.close):
+                raise RuntimeError(self.voice.error)
 
     async def _audio_supervisor(self):
         """看护「音频出口 + 内置麦克风直通」：没有就建，坏了就重建。"""
@@ -744,7 +920,8 @@ class VoiceRole(threading.Thread):
 
     async def _loop_sessions(self):
         while not self.stop_flag.is_set():
-            self._apply_voice_spec()
+            await self._apply_voice_spec()
+            await self._prepare_voice_key()
             addr = self.addr
             try:
                 await self._session()
@@ -984,9 +1161,11 @@ class VoiceRole(threading.Thread):
             if self.addr != addr:
                 return
             if self.voice_spec != self.voice.spec:
-                if toggle or self.voice_spec.get("mode") == "toggle":
+                if (toggle or self.voice_spec.get("mode") == "toggle" or self.voice.bridge
+                        or self.voice_spec.get("provider") == "doubao"):
                     return
-                self._apply_voice_spec()
+                await self._apply_voice_spec()
+            await self._prepare_voice_key()
             if toggle:
                 toggle.wake.clear()
                 await toggle.poll()
@@ -1003,6 +1182,8 @@ class VoiceRole(threading.Thread):
     def _on_status(self, b: bytes):
         active = getattr(self, "_active", False)
         if b[0] == 0x04 and not active:
+            if self.voice_spec != self.voice.spec:
+                return
             self._active = True
             self.sessions += 1
             self._session_frames = 0
@@ -1011,11 +1192,14 @@ class VoiceRole(threading.Thread):
             if self.voice.mode == "tap":
                 self.voice.tap()
             else:
-                self.voice.press()
+                if not self.voice.press():
+                    self._log(self.voice.error or "语音快捷键发送失败")
+                    self._emit("status", {"connected": self.connected, "note": self.voice.error})
         elif b[0] == 0x00 and active:
             self._active = False
             self._emit("key", {"id": "voice", "down": False})
-            self.voice.release()
+            if not self.voice.release():
+                self._log(self.voice.error)
             n = self._session_frames
             self._log(f"语音：▲ 结束（本段 {n} 帧音频 ≈ {n / 62.5:.1f}s）")
             if n < 20:

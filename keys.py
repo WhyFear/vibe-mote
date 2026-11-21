@@ -141,12 +141,13 @@ class INPUT(ctypes.Structure):
     _fields_ = [("type", wintypes.DWORD), ("u", _INPUTunion)]
 
 
-def _kb(vk, up=False, scan=0, flags=0):
+def _kb(vk, up=False, scan=0, flags=0, extra_info=0):
     inp = INPUT()
     inp.type = INPUT_KEYBOARD
     inp.u.ki = KEYBDINPUT(wVk=vk, wScan=scan,
                           dwFlags=flags | (KEYEVENTF_KEYUP if up else 0),
-                          time=0, dwExtraInfo=None)
+                          time=0, dwExtraInfo=ctypes.cast(
+                              ctypes.c_void_p(extra_info), ctypes.POINTER(ctypes.c_ulong)))
     return inp
 
 
@@ -169,14 +170,14 @@ def vk_of(name):
     return VK.get(str(name or "").strip().upper())
 
 
-def key_down(vk):
+def key_down(vk, extra_info=0):
     return _send([_kb(vk, scan=SCAN.get(vk, 0),
-                      flags=KEYEVENTF_EXTENDEDKEY if vk in EXT_VK else 0)])
+                      flags=KEYEVENTF_EXTENDEDKEY if vk in EXT_VK else 0, extra_info=extra_info)])
 
 
-def key_up(vk):
+def key_up(vk, extra_info=0):
     return _send([_kb(vk, up=True, scan=SCAN.get(vk, 0),
-                      flags=KEYEVENTF_EXTENDEDKEY if vk in EXT_VK else 0)])
+                      flags=KEYEVENTF_EXTENDEDKEY if vk in EXT_VK else 0, extra_info=extra_info)])
 
 
 def mods_down(mods):

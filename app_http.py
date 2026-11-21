@@ -213,6 +213,12 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/profiles":
             import profiles
             return self._json(profiles.catalog())
+        if path == "/api/doubao-shortcut":
+            try:
+                from doubao_toggle import read_toggle_shortcut
+                return self._json({"ok": True, "voice": read_toggle_shortcut()})
+            except Exception as exc:
+                return self._json({"ok": False, "msg": str(exc)})
         if path == "/api/uninstall-items":
             import uninstall as un_mod
             # 带上"现在在不在 / 多大"：界面上会显示「（154 MB）」「（不存在）」，
@@ -661,6 +667,10 @@ class Handler(BaseHTTPRequestHandler):
                 import voice as voice_mod
                 role = getattr(app_runtime.ROLES, "voice", None)
                 spec = cfg["voice"]
+                if spec.get("provider") == "doubao":
+                    return self._json({"ok": False, "msg": i18n.L(
+                        "豆包适配请用遥控器测试：按住模式松手提交；点按开关再按一次提交",
+                        "Test Doubao with the remote: release to submit in hold mode, or press again in toggle mode")})
                 vk = voice_mod.VoiceKey(spec)
                 if not vk.ok:
                     return self._json({"ok": False, "msg": i18n.L(
