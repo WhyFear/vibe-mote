@@ -12,7 +12,7 @@ from bleak import BleakClient, BleakScanner
 from bleak.backends.device import BLEDevice
 from bleak.backends.winrt import client as winrt
 
-from voice import VoiceRole
+from voice import ToggleSession, VoiceRole
 
 
 class VoiceReconnectTest(unittest.IsolatedAsyncioTestCase):
@@ -171,7 +171,11 @@ class VoiceReconnectTest(unittest.IsolatedAsyncioTestCase):
         open_requested = asyncio.Event()
 
         async def write(_characteristic, data, **_):
-            if data == b"\x0c\x00":
+            if data == ToggleSession.CAPS:
+                notify_status = self.notify.await_args.args[1]
+                notify_status(None, b"\x04\x03\x02\x07")
+                notify_status(None, bytes.fromhex("0b0100020300f70100"))
+            elif data == b"\x0c\x00":
                 open_requested.set()
             elif data == b"\x0d\x00":
                 self.notify.await_args.args[1](None, b"\x00\x00")
@@ -188,8 +192,6 @@ class VoiceReconnectTest(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(self.stop_role, task)
         await asyncio.wait_for(self.ready.get(), 2)
         old_notify = self.notify.await_args.args[1]
-        old_notify(None, bytes.fromhex("0b0100020300f70100"))
-        old_notify(None, b"\x04\x03\x02\x07")
         old_notify(None, b"\x00\x02")
         await asyncio.wait_for(open_requested.wait(), 2)
         old_notify(None, b"\x04\x00\x02\x00")

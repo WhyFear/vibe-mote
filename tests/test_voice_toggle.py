@@ -87,6 +87,58 @@ class VoiceToggleTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.role.frames, 5)
         self.assertFalse(self.role._active)
 
+    async def test_press_before_caps_opens_on_release(self):
+        await self.toggle.negotiate()
+        self.press(3)
+        await self.toggle.poll()
+        self.assertEqual(self.commands, [ToggleSession.CAPS])
+        self.assertFalse(self.role._active)
+
+        self.toggle.status(CAPS)
+        self.press(3)  # Duplicate START for the same physical press.
+        self.toggle.status(RELEASE)
+        await self.toggle.poll()
+        self.assertEqual(self.commands, [ToggleSession.CAPS, b"\x0c\x00"])
+        self.assertEqual(self.role.sessions, 1)
+        self.toggle.status(start(0, physical=False))
+        self.role.voice.tap.assert_not_called()
+        self.toggle.audio(b"\x01")
+        self.role.voice.tap.assert_called_once()
+
+    async def test_press_and_release_before_caps_request_can_reopen(self):
+        self.press(3)
+        self.toggle.status(RELEASE)
+        await self.toggle.negotiate()
+        self.toggle.status(CAPS)
+        await self.toggle.poll()
+        self.assertEqual(self.commands, [ToggleSession.CAPS, b"\x0c\x00"])
+        self.assertEqual(self.role.sessions, 1)
+
+    async def test_late_caps_does_not_replay_expired_press(self):
+        await self.toggle.negotiate()
+        self.press(3)
+        self.toggle.status(RELEASE)
+        self.clock += ToggleSession.AUDIO_TIMEOUT + 0.01
+        self.toggle.status(CAPS)
+        await self.toggle.poll()
+        self.assertEqual(self.commands, [ToggleSession.CAPS])
+        self.assertFalse(self.role._active)
+
+        self.press(4)
+        self.toggle.status(RELEASE)
+        await self.toggle.poll()
+        self.assertEqual(self.commands, [ToggleSession.CAPS, b"\x0c\x00"])
+
+    async def test_two_presses_before_caps_cancel_pending_start(self):
+        await self.toggle.negotiate()
+        for stream in (3, 4):
+            self.press(stream)
+            self.toggle.status(RELEASE)
+        self.toggle.status(CAPS)
+        await self.toggle.poll()
+        self.assertEqual(self.commands, [ToggleSession.CAPS])
+        self.assertFalse(self.role._active)
+
     async def test_second_press_while_mic_open_is_pending(self):
         await self.reopen()
         self.press(8)

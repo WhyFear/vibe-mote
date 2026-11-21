@@ -156,8 +156,11 @@ class ToggleSession:
         self.with_response = "write" in props and "write-without-response" not in props
         self.wake = asyncio.Event()
         self.now = asyncio.get_running_loop().time
-        self.capable = False
+        self.capable = None if self.can_write else False
         self.caps_due = None
+        self.pending_press = None
+        self.pending_press_due = 0.0
+        self.pending_release = False
         self.phase = "idle"
         self.stream_id = None
         self.last_press_id = None
@@ -191,26 +194,36 @@ class ToggleSession:
             self.note(i18n.L("点按不可用：遥控器没有可写的语音控制特征",
                              "Toggle unavailable: no writable voice control characteristic"))
             return
-        self.caps_due = self.now() + self.AUDIO_TIMEOUT
-        self.note(i18n.L("正在确认点按能力…", "Checking toggle support…"))
+        if self.capable is None:
+            self.caps_due = self.now() + self.AUDIO_TIMEOUT
+            self.note(i18n.L("正在确认点按能力…", "Checking toggle support…"))
         try:
             await self.write(self.CAPS)
         except Exception as e:
-            self.caps_due = None
             self.role._log(f"语音：点按 GET_CAPS 失败 {e!r}")
-            self.note(i18n.L("点按不可用：语音能力查询失败",
-                             "Toggle unavailable: voice capability request failed"))
+            if self.capable is None:
+                self.capable = False
+                self.caps_due = self.pending_press = None
+                self.note(i18n.L("点按不可用：语音能力查询失败",
+                                 "Toggle unavailable: voice capability request failed"))
 
     def status(self, data):
         op = data[0]
         if op == 0x0B:
             self.caps_due = None
+            pending_press, self.pending_press = self.pending_press, None
             self.capable = (self.can_write and len(data) >= 7 and data[1:3] == b"\x01\x00"
                             and bool(data[3] & 0x02) and data[4] == 0x03)
             self.role._log(f"语音：点按 ATVV CAPS {data.hex()}")
             if self.phase == "idle" and not self.exiting:
                 if self.capable:
+                    self.role._log("语音：就绪 —— 点按模式，按一次开始，再按一次结束")
                     self.note(i18n.L("点按就绪 · 按语音键开始", "Toggle ready · press to start"))
+                    if pending_press and self.now() < self.pending_press_due:
+                        self.start_press(*pending_press)
+                        if self.pending_release and self.phase == "holding":
+                            self.reopen_stream(self.now() + self.AUDIO_TIMEOUT)
+                        self.wake.set()
                 else:
                     self.note(i18n.L("点按需要 ATVV 1.0、16 kHz 和按住说话能力",
                                      "Toggle requires ATVV 1.0, 16 kHz and hold-to-talk support"))
@@ -244,25 +257,19 @@ class ToggleSession:
             elif self.phase != "idle":
                 self.stream_id = stream_id
                 self.finish(i18n.L("点按结束", "Finished by remote button"))
-            elif self.capable and self.can_start():
-                self.stream_id = stream_id
-                if codec != 0x02 or not self.role.sink or not self.role.sink.alive:
-                    self.finish(i18n.L("点按不可用：16 kHz 音频出口未就绪",
-                                       "Toggle unavailable: 16 kHz audio output is not ready"))
-                elif self.key.ok:
-                    self.phase = "holding"
-                    self.started_at = self.now()
-                    self.audio_due = self.started_at + self.AUDIO_TIMEOUT
-                    self.reset_decoder()
-                    self.role._session_frames = 0
-                    self.role.sessions += 1
-                    self.role._active = True
-                    if self.role.relay_obj:
-                        self.role.relay_obj.active_holder = False
-                    self.role._emit("key", {"id": "voice", "down": True})
-                    self.note(i18n.L("正在接通遥控器音频…", "Opening remote audio…"))
+            elif self.capable:
+                self.start_press(codec, stream_id)
+            elif self.capable is None and self.can_start():
+                # A press can arrive as soon as status notifications are subscribed.
+                now = self.now()
+                if self.pending_press and now < self.pending_press_due:
+                    self.pending_press = None
                 else:
-                    self.finish(i18n.L("语音快捷键无效", "Invalid voice shortcut"))
+                    self.pending_press = (codec, stream_id)
+                    self.pending_press_due = now + self.AUDIO_TIMEOUT
+                    if self.caps_due is not None:
+                        self.pending_press_due = min(self.pending_press_due, self.caps_due)
+                    self.pending_release = False
         elif reason == 0x00 and stream_id == 0 and self.can_write:
             if self.phase == "opening" and not self.open_pending and self.now() < self.audio_due:
                 if self.stream_id != 0:
@@ -279,6 +286,34 @@ class ToggleSession:
                 self.close_pending.add(stream_id)
         self.wake.set()
 
+    def start_press(self, codec, stream_id):
+        if not self.can_start():
+            return
+        self.stream_id = stream_id
+        if codec != 0x02 or not self.role.sink or not self.role.sink.alive:
+            self.finish(i18n.L("点按不可用：16 kHz 音频出口未就绪",
+                               "Toggle unavailable: 16 kHz audio output is not ready"))
+        elif self.key.ok:
+            self.phase = "holding"
+            self.started_at = self.now()
+            self.audio_due = self.started_at + self.AUDIO_TIMEOUT
+            self.reset_decoder()
+            self.role._session_frames = 0
+            self.role.sessions += 1
+            self.role._active = True
+            if self.role.relay_obj:
+                self.role.relay_obj.active_holder = False
+            self.role._emit("key", {"id": "voice", "down": True})
+            self.note(i18n.L("正在接通遥控器音频…", "Opening remote audio…"))
+        else:
+            self.finish(i18n.L("语音快捷键无效", "Invalid voice shortcut"))
+
+    def reopen_stream(self, deadline):
+        self.stream_id = self.sync = None
+        self.audio_due = deadline
+        self.phase = "opening"
+        self.open_pending = True
+
     def reset_decoder(self):
         if self.role.sink:
             self.role.sink.decoder.reset(*(self.sync or (0, 0)))
@@ -290,13 +325,15 @@ class ToggleSession:
         if self.phase == "closing":
             if reason != 0x04:
                 self.stream_id = None
-        elif ((self.phase == "holding" and reason == 0x02)
-              or (self.phase == "refreshing" and reason == 0x00)):
-            self.stream_id = self.sync = None
-            self.audio_due = (self.refresh_due if self.phase == "refreshing"
-                              else self.now() + self.AUDIO_TIMEOUT)
-            self.phase = "opening"
-            self.open_pending = True
+        elif self.pending_press:
+            if reason == 0x02:
+                self.pending_release = True
+            else:
+                self.pending_press = None
+        elif self.phase == "holding" and reason == 0x02:
+            self.reopen_stream(self.now() + self.AUDIO_TIMEOUT)
+        elif self.phase == "refreshing" and reason == 0x00:
+            self.reopen_stream(self.refresh_due)
         elif self.phase == "refreshing" and reason == 0x04:
             self.stream_id = None
         elif self.stream_id is not None and self.started_at is not None and reason not in (0x00, 0x02):
@@ -359,6 +396,7 @@ class ToggleSession:
                                        or (self.phase == "opening" and not self.open_pending)):
             self.stream_id = 0  # An in-flight software start may not have acknowledged yet.
         self.phase = "closing"
+        self.pending_press = None
         self.open_pending = False
         if self.stream_id is not None:
             self.close_pending.add(self.stream_id)
@@ -388,7 +426,8 @@ class ToggleSession:
     async def poll(self):
         now = self.now()
         if self.caps_due is not None and now >= self.caps_due:
-            self.caps_due = None
+            self.capable = False
+            self.caps_due = self.pending_press = None
             self.note(i18n.L("点按不可用：遥控器未确认语音能力",
                              "Toggle unavailable: no remote voice capability response"))
         if self.started_at is not None and self.phase != "closing":
@@ -937,9 +976,7 @@ class VoiceRole(threading.Thread):
             self._log(f"语音：语音键目标 = {how} {self.voice.label}")
         else:
             self._log(f"语音：✗ 认不出语音键目标 {self.voice_spec} —— 语音键不会发任何键")
-        if toggle:
-            self._log("语音：就绪 —— 点按模式，按一次开始，再按一次结束")
-        else:
+        if not toggle:
             self._log("语音：就绪 —— 按住遥控器【语音键】说话，松开即停")
 
         while (not self.stop_flag.is_set() and not disconnected.is_set()
