@@ -228,14 +228,39 @@ class DoubaoVoiceKeyTest(unittest.TestCase):
     @patch("app_config.open", mock_open(), create=True)
     def test_config_round_trip_and_legacy_mapping_keep_explicit_provider(self, _replace):
         from app_config import save_config
-        import profiles
 
-        _, spec = profiles.build("codex", "doubao")
-        cfg = {"voice": spec, "keys": {"voice": {"type": "hold", "value": "RALT", "mods": []}}}
+        cfg = {"voice": SPEC, "keys": {"voice": {"type": "hold", "value": "RALT", "mods": []}}}
         self.assertEqual(save_config(cfg)["voice"], SPEC)
-        cfg["voice"] = dict(spec, provider="unsupported")
+        cfg["voice"] = dict(SPEC, provider="unsupported")
         with self.assertRaises(ValueError):
             save_config(cfg)
+
+    def test_doubao_profile_previews_and_applies_the_native_toggle_shortcut(self):
+        import profiles
+
+        for key, mods in (("RALT", []), ("SPACE", ["RALT"])):
+            with self.subTest(key=key):
+                native = {"mode": "toggle", "key": key, "mods": mods, "provider": "doubao"}
+                expected = dict(native, provider="doubao-keyboard")
+                with patch("doubao_toggle.read_toggle_shortcut", return_value=native):
+                    preview = next(ime for ime in profiles.catalog()["imes"] if ime["id"] == "doubao")
+                    _, applied = profiles.build("codex", "doubao")
+                self.assertEqual(preview["spec"], expected)
+                self.assertEqual(applied, expected)
+
+    def test_doubao_profile_does_not_guess_an_unavailable_shortcut(self):
+        import profiles
+
+        with patch("doubao_toggle.read_toggle_shortcut", side_effect=FileNotFoundError), \
+                patch("app_http.save_config") as save:
+            from app_http import Handler
+
+            catalog = {ime["id"]: ime for ime in profiles.catalog()["imes"]}
+            self.assertIn("qwen", catalog)
+            self.assertNotIn("key", catalog["doubao"]["spec"])
+            with self.assertRaises(RuntimeError):
+                object.__new__(Handler)._action({"action": "apply-profile", "app": "codex", "ime": "doubao"})
+        save.assert_not_called()
 
 
 @unittest.skipUnless(sys.platform == "win32", "requires the Windows voice role")

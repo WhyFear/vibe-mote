@@ -201,13 +201,12 @@ IMES = {
     },
     "doubao": {
         "name": i18n.pair("豆包输入法", "Doubao IME"),
-        "spec": {"mode": "hold", "key": "RALT", "mods": [], "provider": "doubao"},
+        "spec": {"mode": "toggle", "provider": "doubao-keyboard"},
         "status": "try",
-        "note": i18n.pair("仅豆包 1.0.0.23，需要 frida。按住模式已实测；"
-                         "可在语音页改为实验性「点按开关」，自动读取豆包的右 Alt 或右 Alt+空格免按键。",
-                         "Doubao 1.0.0.23 and frida required. Hold mode is device-tested. "
-                         "Experimental toggle on the Voice page reads Doubao's native "
-                         "Right Alt or Right Alt+Space shortcut."),
+        "note": i18n.pair("读取豆包的免按快捷键。按一次开始，再按一次提交。"
+                         "需要系统 .NET 10 x64 和已就绪的 USB/IP 控制器。",
+                         "Reads Doubao's hands-free shortcut. Press once to start and again to submit. "
+                         "Requires system .NET 10 x64 and an existing USB/IP controller."),
     },
     "custom": {
         "name": i18n.pair("自定义（不动现有语音设置）", "Custom (leave the voice settings alone)"),
@@ -222,14 +221,32 @@ DEFAULT_APP = "workbuddy"
 DEFAULT_IME = "qwen"
 
 
+def _doubao_spec():
+    from doubao_toggle import read_toggle_shortcut
+
+    try:
+        return dict(read_toggle_shortcut(), provider=IMES["doubao"]["spec"]["provider"])
+    except (OSError, ValueError, AttributeError) as exc:
+        raise RuntimeError(i18n.L("读不到豆包的免按快捷键，请检查豆包语音设置",
+                                 "Could not read Doubao's hands-free shortcut. Check Doubao's voice settings.")) from exc
+
+
 def catalog():
     """给前端用的完整目录（含每个键的中文名与说明）。"""
+    imes = []
+    for key, ime in IMES.items():
+        spec, note = ime["spec"], i18n.pick(ime["note"])
+        if key == "doubao":
+            try:
+                spec = _doubao_spec()
+            except RuntimeError as exc:
+                note = str(exc)
+        imes.append({"id": key, "name": i18n.pick(ime["name"]), "spec": spec,
+                     "status": ime["status"], "note": note})
     return {
         "apps": [{"id": k, "name": i18n.pick(v["name"]), "note": i18n.pick(v["note"]),
                   "keys": v["keys"]} for k, v in APPS.items()],
-        "imes": [{"id": k, "name": i18n.pick(v["name"]), "spec": v["spec"],
-                  "status": v["status"], "note": i18n.pick(v["note"])}
-                 for k, v in IMES.items()],
+        "imes": imes,
         "default_app": DEFAULT_APP,
         "default_ime": DEFAULT_IME,
     }
@@ -240,5 +257,7 @@ def build(app_id, ime_id, current=None):
     app = APPS.get(app_id) or APPS[DEFAULT_APP]
     ime = IMES.get(ime_id) or IMES[DEFAULT_IME]
     keys = {k: dict(v) for k, v in app["keys"].items()}   # 深拷贝一份
+    if ime_id == "doubao":
+        return keys, _doubao_spec()
     voice = None if ime["spec"] is None else dict(ime["spec"])
     return keys, voice

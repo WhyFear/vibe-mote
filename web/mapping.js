@@ -105,8 +105,7 @@ var VOICE_PRESETS = {
   sogou: { mode: 'hold', key: 'RCTRL', mods: [], tip: '' },
   wechat: { mode: 'hold', key: 'LWIN', mods: ['CTRL', 'LWIN'], tip: '' },
   win: { mode: 'tap', key: 'H', mods: ['LWIN'], tip: '' },
-  doubao: { mode: 'hold', key: 'RALT', mods: [], provider: 'doubao', tip: 'voice.tip.doubao' },
-  'doubao-keyboard': { mode: 'toggle', key: 'RALT', mods: [], provider: 'doubao-keyboard', tip: 'voice.tip.doubaoKeyboard' },
+  doubao: { mode: 'toggle', key: 'RALT', mods: [], provider: 'doubao-keyboard', tip: 'voice.tip.doubao' },
   custom: null
 };
 
@@ -499,8 +498,8 @@ function renderConfigAll() {
   if (document.activeElement !== $('#voiceMode')) $('#voiceMode').value = config.voice.mode || 'hold';
   if (document.activeElement !== $('#voiceKey')) $('#voiceKey').value = config.voice.key || '';
   buildMods($('#voiceMods'), config.voice.mods);
-  if (doubaoProvider(config.voice.provider)) $('#voicePreset').value = config.voice.provider;
-  else if (doubaoProvider($('#voicePreset').value)) $('#voicePreset').value = '';
+  if (config.voice.provider === VOICE_PRESETS.doubao.provider) $('#voicePreset').value = 'doubao';
+  else if ($('#voicePreset').value === 'doubao') $('#voicePreset').value = '';
   renderVoiceTip();
   // 设置页
   if (document.activeElement !== $('#remoteAddr')) $('#remoteAddr').value = config.remote_addr || '';
@@ -681,6 +680,7 @@ function currentProfile() {
 function imeVoiceLabel(spec) {
   if (!spec) return t('voice.keep');
   var parts = (spec.mods || []).concat(spec.key ? [spec.key] : []);
+  if (spec.mode === 'toggle') return [t('voice.toggle'), parts.join('+')].filter(Boolean).join(' ');
   return t(spec.mode === 'tap' ? 'voice.tapPrefix' : 'voice.holdPrefix', parts.join('+'));
 }
 
