@@ -102,8 +102,11 @@ def verify_service(path):
     return path
 
 
-def find_service():
+def find_service(verify=None):
     """Query paths before attaching; another vendor can also use ImeService.exe."""
+    error = (i18n.L("请先启动豆包输入法", "Start Doubao IME first") if verify else
+             i18n.L("请先启动豆包输入法 1.0.0.23", "Start Doubao IME 1.0.0.23 first"))
+    verify = verify or verify_service
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
     kernel.OpenProcess.restype = wintypes.HANDLE
@@ -115,7 +118,6 @@ def find_service():
         ["tasklist", "/FI", "IMAGENAME eq ImeService.exe", "/FO", "CSV", "/NH"],
         capture_output=True, check=True, timeout=2, creationflags=0x08000000,
     ).stdout.decode("utf-8", "replace")
-    error = i18n.L("请先启动豆包输入法 1.0.0.23", "Start Doubao IME 1.0.0.23 first")
     for row in csv.reader(output.splitlines()):
         if len(row) < 2 or row[0].casefold() != "imeservice.exe" or not row[1].isdigit():
             continue
@@ -129,7 +131,7 @@ def find_service():
             if not kernel.QueryFullProcessImageNameW(handle, 0, buffer, ctypes.byref(size)):
                 continue
             try:
-                return pid, verify_service(buffer.value)
+                return pid, verify(buffer.value)
             except (OSError, RuntimeError) as exc:
                 error = str(exc)
         finally:

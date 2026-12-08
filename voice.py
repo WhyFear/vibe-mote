@@ -96,21 +96,30 @@ class VoiceKey:
         self._pulse_keys = []
         self._shortcut_valid = True
         self._error = ""
-        if self.spec.get("provider") == "doubao":
-            from doubao import DoubaoBridge
-            self.bridge = DoubaoBridge(handsfree=self.mode == "toggle")
-            if self.mode == "toggle":
-                from doubao_toggle import DoubaoToggle
-                self.toggle = DoubaoToggle(self.bridge)
-            hold = self.mode == "hold" and self.key == keys.VK["RALT"] and not self.spec.get("mods")
+        provider = self.spec.get("provider")
+        if provider in ("doubao", "doubao-keyboard"):
+            keyboard = provider == "doubao-keyboard"
+            hold = (not keyboard and self.mode == "hold" and self.key == keys.VK["RALT"]
+                    and not self.spec.get("mods"))
             toggle = self.mode == "toggle" and (
                 (self.key == keys.VK["RALT"] and not self.spec.get("mods")) or
                 (self.key == keys.VK["SPACE"] and self.mods == [keys.VK["RALT"]]
                  and len(self.spec.get("mods") or []) == 1))
             if not (hold or toggle):
                 self.ok = False
-                self._error = i18n.L("豆包按住模式用右 Alt，点按开关须匹配其右 Alt 或右 Alt+空格",
-                                     "Doubao requires hold Right Alt; toggle must match Right Alt or Right Alt+Space")
+                self._error = (i18n.L("新版豆包需要点按模式和匹配的免按快捷键",
+                                      "New Doubao requires toggle mode and the matching hands-free shortcut")
+                               if keyboard else i18n.L("豆包按住模式用右 Alt，点按开关须匹配其右 Alt 或右 Alt+空格",
+                                      "Doubao requires hold Right Alt; toggle must match Right Alt or Right Alt+Space"))
+            if keyboard:
+                from doubao_keyboard import DoubaoKeyboard
+                self.bridge = DoubaoKeyboard(space=self.key == keys.VK["SPACE"])
+            else:
+                from doubao import DoubaoBridge
+                self.bridge = DoubaoBridge(handsfree=self.mode == "toggle")
+            if self.mode == "toggle":
+                from doubao_toggle import DoubaoToggle
+                self.toggle = DoubaoToggle(self.bridge, keyboard=keyboard)
 
     @property
     def ready(self):
@@ -1162,7 +1171,7 @@ class VoiceRole(threading.Thread):
                 return
             if self.voice_spec != self.voice.spec:
                 if (toggle or self.voice_spec.get("mode") == "toggle" or self.voice.bridge
-                        or self.voice_spec.get("provider") == "doubao"):
+                        or self.voice_spec.get("provider") in ("doubao", "doubao-keyboard")):
                     return
                 await self._apply_voice_spec()
             await self._prepare_voice_key()

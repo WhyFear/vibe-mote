@@ -220,7 +220,8 @@ def _selftest():
     print(f"python: {sys.version.split()[0]}  ({sys.executable})")
     print(f"程序目录: {HERE}")
     print(f"sys.path: {sys.path}")
-    for mod in ("voice", "keys", "doubao", "doubao_toggle", "voice_capture", "profiles", "uninstall", "elevate_setup", "i18n", "launcher", "tray"):
+    for mod in ("voice", "keys", "doubao", "doubao_keyboard", "doubao_toggle", "voice_capture",
+                "profiles", "uninstall", "elevate_setup", "i18n", "launcher", "tray"):
         try:
             __import__(mod)
             print(f"  ✓ import {mod}")

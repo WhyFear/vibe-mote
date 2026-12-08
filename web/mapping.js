@@ -106,6 +106,7 @@ var VOICE_PRESETS = {
   wechat: { mode: 'hold', key: 'LWIN', mods: ['CTRL', 'LWIN'], tip: '' },
   win: { mode: 'tap', key: 'H', mods: ['LWIN'], tip: '' },
   doubao: { mode: 'hold', key: 'RALT', mods: [], provider: 'doubao', tip: 'voice.tip.doubao' },
+  'doubao-keyboard': { mode: 'toggle', key: 'RALT', mods: [], provider: 'doubao-keyboard', tip: 'voice.tip.doubaoKeyboard' },
   custom: null
 };
 
@@ -236,6 +237,10 @@ function renderPadLabels() {
 }
 
 // 语音页预设备注（换语言要跟着变）
+function doubaoProvider(value) {
+  return value === 'doubao' || value === 'doubao-keyboard' ? value : undefined;
+}
+
 function renderVoiceTip() {
   var tip = $('#voiceTip');
   if (!tip) return;
@@ -243,10 +248,10 @@ function renderVoiceTip() {
   var p = sel ? VOICE_PRESETS[sel.value] : null;
   tip.textContent = (p && p.tip) ? t(p.tip) : '';
   $('#voiceToggleHint').hidden = $('#voiceMode').value !== 'toggle';
-  var doubao = config && config.voice.provider === 'doubao';
+  var doubao = config && doubaoProvider(config.voice.provider);
   $('#voiceToggleHint').textContent = t(doubao ? 'voice.doubaoToggleHint' : 'voice.toggleHint');
   Array.from($('#voiceMode').options).forEach(function (option) {
-    option.disabled = doubao && option.value === 'tap';
+    option.disabled = (doubao === 'doubao-keyboard' && option.value !== 'toggle') || (doubao === 'doubao' && option.value === 'tap');
   });
   $('#btnTestVoice').disabled = !!doubao;
 }
@@ -475,7 +480,7 @@ function normalizeConfig(r) {
       mode: (r.voice && r.voice.mode) || 'hold',
       key: (r.voice && r.voice.key) || '',
       mods: (r.voice && Array.isArray(r.voice.mods)) ? r.voice.mods.slice() : [],
-      provider: (r.voice && r.voice.provider === 'doubao') ? 'doubao' : undefined
+      provider: doubaoProvider(r.voice && r.voice.provider)
     },
     audio: {
       gain: (r.audio && typeof r.audio.gain === 'number') ? r.audio.gain : 4.0,
@@ -494,8 +499,8 @@ function renderConfigAll() {
   if (document.activeElement !== $('#voiceMode')) $('#voiceMode').value = config.voice.mode || 'hold';
   if (document.activeElement !== $('#voiceKey')) $('#voiceKey').value = config.voice.key || '';
   buildMods($('#voiceMods'), config.voice.mods);
-  if (config.voice.provider === 'doubao') $('#voicePreset').value = 'doubao';
-  else if ($('#voicePreset').value === 'doubao') $('#voicePreset').value = '';
+  if (doubaoProvider(config.voice.provider)) $('#voicePreset').value = config.voice.provider;
+  else if (doubaoProvider($('#voicePreset').value)) $('#voicePreset').value = '';
   renderVoiceTip();
   // 设置页
   if (document.activeElement !== $('#remoteAddr')) $('#remoteAddr').value = config.remote_addr || '';
@@ -595,7 +600,7 @@ function importConfig(file) {
         mode: obj.voice.mode || 'hold',
         key: obj.voice.key || '',
         mods: Array.isArray(obj.voice.mods) ? obj.voice.mods.slice() : [],
-        provider: obj.voice.provider === 'doubao' ? 'doubao' : undefined
+        provider: doubaoProvider(obj.voice.provider)
       };
     }
     if (obj.keys && typeof obj.keys === 'object') {
@@ -804,25 +809,26 @@ function bindMappingUI(doAction, loadState) {
 
   // 语音页
   bindCapture($('#voiceCapture'), $('#voiceKey'), $('#voiceCaptureHint'), function () { return false; });
-  $('#voiceMode').addEventListener('change', function () {
-    if (config && config.voice.provider === 'doubao') {
-      var toggle = $('#voiceMode').value === 'toggle';
-      if (toggle) {
-        $('#btnSaveVoice').disabled = true;
-        renderVoiceTip();
-        return api('/api/doubao-shortcut').then(function (r) {
-          if (!r.ok) throw new Error(r.msg);
-          if (config.voice.provider === 'doubao' && $('#voiceMode').value === 'toggle') {
-            $('#voiceKey').value = r.voice.key;
-            buildMods($('#voiceMods'), r.voice.mods);
-          }
-        }).catch(function (e) { toast(e.message, true); })
-          .finally(function () { $('#btnSaveVoice').disabled = false; });
+  function loadDoubaoShortcut() {
+    var provider = config && doubaoProvider(config.voice.provider);
+    if (!provider || $('#voiceMode').value !== 'toggle') return;
+    $('#btnSaveVoice').disabled = true;
+    return api('/api/doubao-shortcut').then(function (r) {
+      if (!r.ok) throw new Error(r.msg);
+      if (config.voice.provider === provider && $('#voiceMode').value === 'toggle') {
+        $('#voiceKey').value = r.voice.key;
+        buildMods($('#voiceMods'), r.voice.mods);
       }
+    }).catch(function (e) { toast(e.message, true); })
+      .finally(function () { $('#btnSaveVoice').disabled = false; });
+  }
+  $('#voiceMode').addEventListener('change', function () {
+    if (config && config.voice.provider === 'doubao' && $('#voiceMode').value === 'hold') {
       $('#voiceKey').value = 'RALT';
       buildMods($('#voiceMods'), []);
     }
     renderVoiceTip();
+    return loadDoubaoShortcut();
   });
   $('#voicePreset').addEventListener('change', function (e) {
     var p = VOICE_PRESETS[e.target.value];
@@ -833,6 +839,7 @@ function bindMappingUI(doAction, loadState) {
       buildMods($('#voiceMods'), p.mods);
     }
     renderVoiceTip();
+    return loadDoubaoShortcut();
   });
   $('#btnSaveVoice').addEventListener('click', function () {
     if (!config) return;

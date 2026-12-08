@@ -667,7 +667,7 @@ class Handler(BaseHTTPRequestHandler):
                 import voice as voice_mod
                 role = getattr(app_runtime.ROLES, "voice", None)
                 spec = cfg["voice"]
-                if spec.get("provider") == "doubao":
+                if spec.get("provider") in ("doubao", "doubao-keyboard"):
                     return self._json({"ok": False, "msg": i18n.L(
                         "豆包适配请用遥控器测试：按住模式松手提交；点按开关再按一次提交",
                         "Test Doubao with the remote: release to submit in hold mode, or press again in toggle mode")})

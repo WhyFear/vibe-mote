@@ -1,4 +1,4 @@
-"""Doubao hands-free lifecycle; the private stop call runs in a bounded child."""
+"""Capture ownership for the Doubao hands-free start and submit paths."""
 
 import asyncio
 import ctypes
@@ -122,8 +122,9 @@ def capture_snapshot(pid):
 class DoubaoToggle:
     START_TIMEOUT = 3.0
 
-    def __init__(self, bridge):
+    def __init__(self, bridge, *, keyboard=False):
         self.bridge = bridge
+        self.keyboard = keyboard
         self.generation = None
         self.identity = None
         self.manual_finish = False
@@ -142,7 +143,8 @@ class DoubaoToggle:
             if not self.bridge.ready:
                 return False
             if self.generation is not self.bridge.session:
-                verify_stop_files(self.bridge.path)
+                if not self.keyboard:
+                    verify_stop_files(self.bridge.path)
                 self.generation = self.bridge.session
             if self.manual_finish:
                 if capture_snapshot(self.bridge.pid):
@@ -165,29 +167,35 @@ class DoubaoToggle:
         self.identity = None
         self._finish_task = None
         try:
+            if self.keyboard:
+                await asyncio.to_thread(self.bridge.refresh_ime)
             if not self.ready or await self._read():
                 raise RuntimeError(i18n.L("豆包已有录音或适配未就绪，请先结束当前听写",
                                          "Doubao is recording or not ready; finish current dictation first"))
             if not can_start() or not self.ready:
                 return False
-            key_events = self.bridge.key_events
+            key_events = None if self.keyboard else self.bridge.key_events
             sent = True
-            delivered = send_shortcut()
+            if self.keyboard:
+                await asyncio.to_thread(self.bridge.pulse, "start")
+                delivered = True
+            else:
+                delivered = send_shortcut()
             loop = asyncio.get_running_loop()
             deadline = loop.time() + self.START_TIMEOUT
             while loop.time() < deadline:
                 if not self.bridge.ready or self.generation is not self.bridge.session:
                     raise RuntimeError("Doubao adapter disconnected during startup")
                 active = await self._read()
-                if len(active) == 1 and self.bridge.key_events > key_events:
+                if len(active) == 1 and (self.keyboard or self.bridge.key_events > key_events):
                     self.identity = next(iter(active))
                     self.error = ""
                     return delivered and can_start()
                 if len(active) > 1:
                     raise RuntimeError("Doubao capture ownership is ambiguous")
                 await asyncio.sleep(0.05)
-            raise RuntimeError(i18n.L("未确认豆包开始录音，请核对其免按快捷键为右 Alt+空格",
-                                     "Doubao capture not confirmed; check its hands-free shortcut is Right Alt+Space"))
+            raise RuntimeError(i18n.L("未确认豆包开始录音，请核对其免按快捷键",
+                                     "Doubao capture not confirmed; check its hands-free shortcut"))
         except asyncio.CancelledError:
             self.manual_finish = sent
             self.error = i18n.L("豆包启动被取消，请检查并手动结束录音",
@@ -241,7 +249,16 @@ class DoubaoToggle:
         try:
             if await self._read() != {identity}:
                 return True
-            await asyncio.to_thread(finish_capture, self.bridge.path, identity)
+            if self.keyboard:
+                await asyncio.to_thread(self.bridge.pulse, "finish")
+                loop = asyncio.get_running_loop()
+                deadline = loop.time() + STOP_TIMEOUT
+                while identity in await self._read():
+                    if loop.time() >= deadline:
+                        raise RuntimeError(i18n.L("豆包仍在录音", "Doubao is still recording"))
+                    await asyncio.sleep(0.05)
+            else:
+                await asyncio.to_thread(finish_capture, self.bridge.path, identity)
             self.error = ""
             return True
         except Exception as exc:
@@ -257,7 +274,7 @@ class DoubaoToggle:
         if self.identity is not None:
             self.error = "Doubao capture still owned; finish it before detaching"
             return False
-        if self.manual_finish:
+        if self.manual_finish and not self.keyboard:
             try:
                 if capture_snapshot(self.bridge.pid):
                     return False

@@ -326,6 +326,82 @@ class DoubaoToggleIntegrationTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.pulse), 4)
         self.assertFalse(self.role._active)
 
+    def use_virtual_keyboard(self):
+        from voice import VoiceKey
+
+        keyboard = SimpleNamespace(ready=True, session=object(), pid=41, error="", pulse=Mock(),
+                                   refresh_ime=Mock(), prepare=Mock(return_value=True))
+        spec = {"mode": "toggle", "key": "RALT", "mods": [], "provider": "doubao-keyboard"}
+        with patch("doubao_keyboard.DoubaoKeyboard", return_value=keyboard), \
+                patch("doubao.DoubaoBridge", side_effect=AssertionError("legacy hook")), \
+                patch.object(dt, "read_toggle_shortcut", return_value=spec), \
+                patch.object(dt, "verify_stop_files", side_effect=AssertionError("legacy RPC")):
+            self.role.voice_spec = spec
+            self.role.voice = VoiceKey(spec)
+            self.assertTrue(self.role.voice.prepare())
+        self.session.key = self.role.voice
+        self.control = self.role.voice.toggle
+        self.control._read = AsyncMock(side_effect=[set(), {CAPTURE}])
+        return keyboard
+
+    async def test_new_doubao_uses_the_keyboard_once_per_remote_press(self):
+        keyboard = self.use_virtual_keyboard()
+        await self.listening()
+        def submit(action):
+            self.assertEqual(action, "finish")
+            self.control._read.return_value = set()
+        keyboard.pulse.side_effect = submit
+        self.session.status(bytes((4, 3, 2, 8)))
+        self.session.status(bytes((0, 2)))
+        await self.session.poll()
+        await self.session.shutdown("stopped")
+        self.assertEqual([entry.args for entry in keyboard.pulse.call_args_list], [("start",), ("finish",)])
+        self.role.sink.feed_adpcm.assert_called_once()
+        self.assertEqual(self.pulse, [])
+        self.stop.assert_not_called()
+
+    async def test_new_doubao_does_not_toggle_a_replacement_capture(self):
+        keyboard = self.use_virtual_keyboard()
+        await self.listening()
+        self.control._read.return_value = {(CAPTURE[0], "different capture", CAPTURE[2])}
+        self.session.status(bytes((4, 3, 2, 8)))
+        self.session.status(bytes((0, 2)))
+        await self.session.poll()
+        keyboard.pulse.assert_called_once_with("start")
+
+    async def test_new_doubao_does_not_retry_an_unconfirmed_finish(self):
+        keyboard = self.use_virtual_keyboard()
+        keyboard.pulse.side_effect = [None, RuntimeError("The Doubao input field changed")]
+        await self.listening()
+        self.session.status(bytes((4, 3, 2, 8)))
+        self.session.status(bytes((0, 2)))
+        await self.session.poll()
+        self.assertFalse(await self.control.finish())
+        self.assertEqual([entry.args for entry in keyboard.pulse.call_args_list], [("start",), ("finish",)])
+        self.assertIn("field changed", self.role.note)
+
+    async def test_new_doubao_reports_when_the_capture_does_not_stop(self):
+        keyboard = self.use_virtual_keyboard()
+        await self.listening()
+        with patch.object(dt, "STOP_TIMEOUT", 0):
+            self.assertFalse(await self.control.finish())
+        self.assertTrue(self.control.manual_finish)
+        self.assertEqual([entry.args for entry in keyboard.pulse.call_args_list], [("start",), ("finish",)])
+
+    async def test_keyboard_helper_exit_recovers_only_reported_keys(self):
+        import io
+        from queue import Queue
+        from doubao_keyboard import DoubaoKeyboard
+
+        keyboard = DoubaoKeyboard(space=True)
+        keyboard._collect_output(io.StringIO("keys:ralt-space\n"), Queue())
+        pressed = {0xA5, 0x20, 0xA2}
+        with patch("keys.key_is_down", side_effect=lambda vk: vk in pressed), \
+                patch("keys.key_up", side_effect=pressed.discard), patch("doubao_keyboard.time.sleep"):
+            keyboard.close()
+        self.assertEqual(pressed, {0xA2})
+        self.assertEqual(keyboard._held, ())
+
     async def test_actual_modifier_only_shortcut_does_not_send_a_cancelling_space(self):
         from voice import VoiceKey
 

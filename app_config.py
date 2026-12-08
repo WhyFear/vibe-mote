@@ -104,8 +104,8 @@ def save_config(cfg):
     clean["voice"] = {"mode": mode if mode in ("tap", "toggle") else "hold",
                       "key": str(v.get("key") or "RALT"),
                       "mods": [str(x).upper() for x in (v.get("mods") or [])]}
-    if v.get("provider") == "doubao":
-        clean["voice"]["provider"] = "doubao"
+    if v.get("provider") in ("doubao", "doubao-keyboard"):
+        clean["voice"]["provider"] = v["provider"]
     elif v.get("provider"):
         raise ValueError("Unknown voice provider")
     a = cfg.get("audio") or {}

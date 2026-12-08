@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <RuntimeFrameworkVersion>10.0.14</RuntimeFrameworkVersion>
+    <UseAppHost>false</UseAppHost>
+    <PlatformTarget>x64</PlatformTarget>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <Nullable>enable</Nullable>
+    <KernelGenMode>catalog</KernelGenMode>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="$(HidMaestroSource)/**/*.cs" />
+  </ItemGroup>
+  <Import Project="$(HidMaestroSource)/../HIDMaestro.KernelGen/KernelGen.targets" />
+</Project>

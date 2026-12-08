@@ -61,8 +61,8 @@ and mappings can be exported / imported.
 
 ## 1. What makes this build clean
 
-- ✅ **No drivers installed** (no virtual HID, no kernel filter driver, doesn't touch HidHide)
-- ✅ **The voice part needs no administrator privileges.** Key mapping (optional) needs **one** elevation — Frida has to inject into the Bluetooth HID driver host and register a temporary helper service; after clicking "**One-click optimization**" a highest-privilege scheduled task does it for you, **and it never prompts again**. The other prompt is installing the virtual audio cable (that is its own installer's requirement). Details in section 5.5 below
+- ✅ **Ordinary voice and key mapping run in user mode.** The new Doubao preset connects to an existing USB/IP controller
+- ✅ **Ordinary voice needs no administrator privileges.** Key mapping (optional) needs **one** elevation — Frida has to inject into the Bluetooth HID driver host and register a temporary helper service; after clicking "**One-click optimization**" a highest-privilege scheduled task does it for you, **and it never prompts again**. The other prompt is installing the virtual audio cable (that is its own installer's requirement). Details in section 5.5 below
 - ✅ **No console windows flash**: one client process, with temporary helpers and startup windows hidden, and nothing flashes on autostart either
 - ✅ **No test mode, no disabling Secure Boot, no system file changes**
 - ✅ **The UI only listens on `127.0.0.1`**, so it never triggers a firewall prompt
@@ -120,13 +120,17 @@ on-device validation of Doubao's global voice setting. Disconnecting releases th
 changing presets or stopping also detaches the hook. The adapter independently implements the
 mechanism using build facts published in [Remote Mic v1.0.106](https://github.com/ZSTDJan/windows-remote-mic-app/blob/v1.0.106/apps/windows/rc003/src/ovb_rc003/doubao_rpc.py).
 
-> Ordinary voice shortcuts use ATVV and do not need frida. Key mapping and the experimental Doubao adapter require it.
+For newer Doubao versions, select **Voice → New Doubao (toggle)**. Press the remote's voice button once to start and again to submit.
+This preset reads Doubao's Right Alt or Right Alt+Space shortcut. Its helper uses the system's .NET 10.0.14 x64 runtime and an existing USB/IP controller.
+To build the helper from source with a .NET 10 SDK, see `python keyboard/build.py --help`.
+
+> Ordinary voice shortcuts use ATVV and do not need frida. Key mapping and the legacy Doubao adapter require it.
 > Installing frida triggers one UAC prompt on first attach (Frida installs a helper for itself); after running this project's "one-click optimization",
 > autostart switches to a highest-privilege scheduled task, and **it never prompts again**.
 
 ### What is explicitly **not** needed (don't be misled by older guides)
 
-❌ WinUHid / virtual HID driver　❌ Test signing / disabling Secure Boot　❌ HidHide　❌ Interception driver　❌ A resident administrator process
+❌ WinUHid　❌ Test signing / disabling Secure Boot　❌ HidHide　❌ Interception driver　❌ A resident administrator process
 
 ---
 

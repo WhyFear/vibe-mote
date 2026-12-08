@@ -8,6 +8,7 @@
 |---|---|---|---|
 | Python 运行时 | 3.13 | PSF License Agreement | 离线包内置的解释器 |
 | [frida](https://frida.re/) | 17.18.0 | wxWindows Library Licence 3.1（LGPL-2.1 加例外） | 读取蓝牙 HID 报文，实现按键映射；可选的豆包语音快捷键适配 |
+| [HIDMaestro](https://github.com/hifihedgehog/HIDMaestro/releases/tag/v2.3.0) | 2.3.0 | MIT | 可选的新版豆包键盘助手使用其托管 USB/IP 键盘代码 |
 | [bleak](https://github.com/hbldh/bleak) | 3.0.2 | MIT | 蓝牙 GATT：语音键状态 + 麦克风音频 |
 | [sounddevice](https://github.com/spatialaudio/python-sounddevice) | 0.5.6 | MIT | 音频输入输出（PortAudio 绑定） |
 | [cffi](https://cffi.readthedocs.io/) | 2.1.1 | MIT | sounddevice 的依赖 |
@@ -22,6 +23,7 @@
   `runtime\Lib\site-packages\<组件>-<版本>.dist-info\` 下找到；
   内置 Python 的许可原文在 `runtime\LICENSE.txt`。
 - 轻包：依赖由 `pip` 从 PyPI 安装，许可文件在对应包目录里。
+- 构建可选的新版豆包助手时，HIDMaestro 的许可和第三方声明随组件放在 `runtime\doubao-keyboard\`。
 - **VB-CABLE**：许可原文随包分发（`vbcable\readme.txt`，官方原文件），
   也在 VB-Audio 官网 <https://vb-audio.com/Cable/> 与其安装器的许可页上。
 

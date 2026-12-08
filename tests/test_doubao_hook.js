@@ -193,5 +193,16 @@ assert.equal(element('#voiceMode').options[1].disabled, false);
 assert.equal(element('#btnTestVoice').disabled, false);
 assert.equal(element('#voiceToggleHint').textContent, 'voice.toggleHint');
 
+ui.api = async () => ({ ok: true, voice: { key: 'SPACE', mods: ['RALT'] } });
+element('#voicePreset').value = 'doubao-keyboard';
+await element('#voicePreset').change({ target: { value: 'doubao-keyboard' } });
+assert.equal(ui.config.voice.provider, 'doubao-keyboard');
+assert.equal(element('#voiceMode').value, 'toggle');
+assert.equal(element('#voiceMode').options[0].disabled, true);
+assert.equal(element('#voiceMode').options[2].disabled, false);
+assert.equal(element('#voiceKey').value, 'SPACE');
+assert.deepEqual(Array.from(shownMods), ['RALT']);
+assert.equal(element('#btnSaveVoice').disabled, false);
+assert.equal(ui.normalizeConfig({ voice: { provider: 'doubao-keyboard' } }).voice.provider, 'doubao-keyboard');
 
 })().then(() => console.log('Doubao hook filtering and native shortcut UI checks passed')).catch(error => { console.error(error); process.exitCode = 1; });
