@@ -209,6 +209,58 @@ class ToggleLifecycleTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await self.control.finish())
         self.stop.assert_not_called()
 
+    async def test_empty_snapshot_is_rechecked_once_for_the_same_capture(self):
+        await self.begin()
+        self.read.reset_mock()
+        self.read.side_effect = [set(), {CAPTURE}]
+        self.assertTrue(await self.control.observe())
+        self.assertEqual(self.read.await_count, 2)
+        self.assertEqual(self.control.identity, CAPTURE)
+        self.assertEqual(self.bridge.key_events, 2)
+        self.stop.assert_not_called()
+
+    async def test_ended_replaced_and_multiple_captures_are_distinguished(self):
+        for replies, note in (([set(), set()], "已结束"),
+                              ([set(), {REPLACEMENT}], "已被替换"),
+                              ([{CAPTURE, REPLACEMENT}], "多个录音")):
+            with self.subTest(note=note):
+                self.control.identity = CAPTURE
+                self.control._next_poll = 0
+                self.read.reset_mock()
+                self.read.side_effect = replies
+                self.assertFalse(await self.control.observe())
+                self.assertIn(note, self.control.error)
+                self.assertEqual(self.read.await_count, len(replies))
+                self.assertIsNone(self.control.identity)
+        self.stop.assert_not_called()
+
+    async def test_recheck_cannot_reclaim_a_capture_after_a_restart(self):
+        await self.begin()
+        async def restarted():
+            self.bridge.session = object()
+            return {CAPTURE}
+        self.read.side_effect = restarted
+        self.assertFalse(await self.control.observe())
+        self.assertIsNone(self.control.identity)
+        await self.control.finish()
+        self.stop.assert_not_called()
+
+    async def test_capture_recheck_is_bounded_and_never_sends_a_stop_on_timeout(self):
+        await self.begin()
+        self.control.EMPTY_RECHECK_TIMEOUT = .03
+        async def stall_second_read():
+            if self.read.await_count == 1:
+                return set()
+            await asyncio.Event().wait()
+        self.read.reset_mock()
+        self.read.side_effect = stall_second_read
+        self.assertFalse(await asyncio.wait_for(self.control.observe(), .5))
+        self.assertIsNone(self.control.identity)
+        self.assertTrue(self.control.manual_finish)
+        self.assertEqual(self.read.await_count, 2)
+        self.assertFalse(await self.control.finish())
+        self.stop.assert_not_called()
+
     async def test_process_restart_and_uncertain_metadata_abandon_stop(self):
         await self.begin()
         self.bridge.session = object()
@@ -523,3 +575,13 @@ class DoubaoToggleIntegrationTest(unittest.IsolatedAsyncioTestCase):
         await self.session.poll()
         self.assertFalse(self.role._active)
         self.stop.assert_not_called()
+
+    async def test_toggle_survives_one_missing_snapshot_without_a_second_shortcut(self):
+        keyboard = self.use_virtual_keyboard()
+        await self.listening()
+        self.control._next_poll = 0
+        self.control._read.side_effect = [set(), {CAPTURE}]
+        await self.session.poll()
+        self.assertEqual(self.session.phase, "streaming")
+        self.assertEqual(self.client.write_gatt_char.await_count, 1)
+        keyboard.pulse.assert_called_once_with("start")

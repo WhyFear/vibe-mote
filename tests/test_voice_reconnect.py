@@ -224,6 +224,122 @@ class VoiceReconnectTest(unittest.IsolatedAsyncioTestCase):
         return next(call.args[1] for call in reversed(self.notify.await_args_list)
                     if call.args[0].uuid == uuid)
 
+    async def test_toggle_captures_a_tap_while_audio_notifications_are_enabled(self):
+        self.role.set_voice_spec({"mode": "toggle", "key": "RALT"})
+        self.service.characteristics.append(SimpleNamespace(
+            uuid="ab5e0002", properties=["write-without-response"]))
+        self.role.sink = SimpleNamespace(
+            alive=True, reset=Mock(), decoder=Mock(), feed_adpcm=Mock(), tail_delay=lambda: 0)
+        tap = self.start_patch(patch("voice.VoiceKey.tap", return_value=True))
+        calls = []
+        async def notify(characteristic, callback):
+            calls.append(characteristic.uuid)
+            if characteristic.uuid == "ab5e0003" and "ab5e0004" in calls:
+                status = self.toggle_notify("ab5e0004")
+                status(None, b"\x04\x03\x02\x01")
+                status(None, b"\x00\x02")
+
+        async def write(_, data, **kwargs):
+            calls.append(data)
+            if data == ToggleSession.CAPS:
+                self.toggle_notify("ab5e0004")(None, bytes.fromhex("0b0100020300f70100"))
+            elif data == b"\x0d\x00":
+                self.toggle_notify("ab5e0004")(None, b"\x00\x00")
+        self.notify.side_effect = notify
+        self.start_patch(patch.object(BleakClient, "write_gatt_char", side_effect=write))
+        self.launch()
+        await self.until(lambda: self.role.connected)
+        self.assertEqual(calls[:2], ["ab5e0004", "ab5e0003"])
+        await self.until(lambda: len(calls) == 4)
+        self.assertEqual(calls[2:], [ToggleSession.CAPS, b"\x0c\x00"])
+        tap.assert_not_called()
+
+    async def test_idle_sleep_then_release_before_caps_recovers_one_tap(self):
+        self.role.set_voice_spec({"mode": "toggle", "key": "RALT"})
+        self.service.characteristics.append(SimpleNamespace(
+            uuid="ab5e0002", properties=["write-without-response"]))
+        self.role.sink = SimpleNamespace(
+            alive=True, reset=Mock(), decoder=Mock(), feed_adpcm=Mock(), tail_delay=lambda: 0)
+        self.role.WAKE_MIN_OFFLINE = .04
+        tap = self.start_patch(patch("voice.VoiceKey.tap", return_value=True))
+        opens = []
+
+        async def write(_, data, **kwargs):
+            status = self.toggle_notify("ab5e0004")
+            if data == ToggleSession.CAPS:
+                # The capture at 17:38:23 contained a release, but no matching START.
+                status(None, b"\x00\x02")
+                status(None, bytes.fromhex("0b0100020300f70100"))
+            elif data == b"\x0c\x00":
+                opens.append(self.discover.await_count)
+                status(None, b"\x04\x00\x02\x00")
+                self.toggle_notify("ab5e0003")(None, bytearray(128))
+            elif data[0] == 0x0D:
+                status(None, b"\x00\x00")
+
+        self.start_patch(patch.object(BleakClient, "write_gatt_char", side_effect=write))
+        self.launch()
+        await self.until(lambda: self.role.connected)
+        self.assertEqual(opens, [])  # Already online at startup.
+        self.role._toggle.last_signal -= 60  # Idle for a minute before sleep.
+
+        async def sleep_and_wake():
+            before = len(self.events)
+            self.change_link(Link.DISCONNECTED)
+            await self.until(lambda: any(k == "log" and "Windows" in p
+                                        for k, p in self.events[before:]))
+            await asyncio.sleep(.08)
+            self.change_link(Link.CONNECTED)
+            await self.until(lambda: self.role.connected)
+
+        await sleep_and_wake()
+        await self.until(lambda: self.role._active)
+        self.assertEqual(opens, [2])
+        tap.assert_called_once()
+        self.toggle_notify("ab5e0004")(None, b"\x00\x02")
+        await sleep_and_wake()  # A lost recording cannot authorize a new one.
+        self.assertEqual(opens, [2])
+        self.assertFalse(self.role._active)
+        self.assertEqual(tap.call_count, 2)
+
+    async def test_quick_drop_recent_release_and_setup_retry_cannot_recover_a_release(self):
+        self.role.set_voice_spec({"mode": "toggle", "key": "RALT"})
+        self.service.characteristics.append(SimpleNamespace(
+            uuid="ab5e0002", properties=["write-without-response"]))
+        self.role.sink = SimpleNamespace(
+            alive=True, reset=Mock(), decoder=Mock(), feed_adpcm=Mock(), tail_delay=lambda: 0)
+        tap = self.start_patch(patch("voice.VoiceKey.tap", return_value=True))
+        deadlines = []
+        writes = []
+
+        async def write(_, data, **kwargs):
+            writes.append(data)
+            if data == ToggleSession.CAPS:
+                deadlines.append(self.role._toggle.wake_deadline)
+                status = self.toggle_notify("ab5e0004")
+                status(None, b"\x00\x02")
+                if len(deadlines) == 4:
+                    raise OSError("First cached setup failed")
+                status(None, bytes.fromhex("0b0100020300f70100"))
+
+        self.start_patch(patch.object(BleakClient, "write_gatt_char", side_effect=write))
+        self.launch()
+        await self.until(lambda: self.role.connected)
+        for idle, min_offline in ((True, 60), (False, 0), (True, 0)):
+            if idle:
+                self.role._toggle.last_signal -= 60
+            self.role.WAKE_MIN_OFFLINE = min_offline
+            before = len(self.events)
+            self.change_link(Link.DISCONNECTED)
+            await self.until(lambda: any(k == "log" and "Windows" in p
+                                        for k, p in self.events[before:]))
+            self.change_link(Link.CONNECTED)
+            await self.until(lambda: self.role.connected)
+        self.assertEqual([bool(t) for t in deadlines], [False, False, False, True, False])
+        self.assertEqual(writes, [ToggleSession.CAPS] * 5)
+        self.assertFalse(self.role._active)
+        tap.assert_not_called()
+
     async def test_toggle_invalid_cached_control_requires_fresh_caps(self):
         self.role.set_voice_spec({"mode": "toggle", "key": "RALT"})
         ctl = SimpleNamespace(uuid="ab5e0002", properties=[])

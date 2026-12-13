@@ -53,6 +53,7 @@ class Roles:
         self.voice = None
         self.keytap = None
         self.lock = threading.Lock()
+        self._environment = None
 
     def _on_event(self, kind, payload=None):
         if kind == "log":
@@ -74,7 +75,11 @@ class Roles:
                     BUS.log(f"[按键] {label} → "
                             + (describe_mapping(m) if m else "（未映射）"))
         elif kind == "status":
-            BUS.push({"ev": "state", "state": state_snapshot(self.cfg, self)})
+            # 蓝牙回调只读内存。启动、停止和 /api/state 负责完整的环境检查。
+            # 首次检查尚未结束时，启动流程本身会推送最新状态。
+            environment = self._environment
+            if environment is not None:
+                BUS.push({"ev": "state", "state": _with_live_state(environment, self.cfg, self)})
 
     def start(self):
         d = deps_state()
@@ -217,6 +222,31 @@ ROLES: Roles | None = None
 TRAY = None
 
 
+def _with_live_state(environment, cfg, roles):
+    v = getattr(roles, "voice", None)
+    k = getattr(roles, "keytap", None)
+    return {
+        **environment,
+        "running": bool(roles and roles.running),
+        "remote_addr": cfg.get("remote_addr"),
+        "voice": {
+            "mode": (cfg.get("voice") or {}).get("mode", "hold"),
+            "key": (cfg.get("voice") or {}).get("key", "RALT"),
+            "mods": (cfg.get("voice") or {}).get("mods", []),
+            "ready": bool(v and v.voice.ready),
+            "connected": bool(v and v.connected),
+            "note": ((v.voice.error or v.note) if v else i18n.L("未启动", "Not started")),
+        },
+        "keys": {
+            "ready": bool(k and k.ready),
+            "note": (k.note if k else (i18n.L("未安装 frida", "frida not installed")
+                                       if not environment["deps"]["ok"]
+                                       else i18n.L("未启动", "Not started"))),
+            "blocked_count": len(getattr(k, "blocked_usages", []) or []),
+        },
+    }
+
+
 def state_snapshot(cfg, roles=None):
     roles = roles or ROLES
     d = deps_state()
@@ -233,26 +263,7 @@ def state_snapshot(cfg, roles=None):
              cable_ok=bool(cable["installed"] or cable["registered"]),
              cable_usable=bool(cable["installed"]),
              cable_ghost=bool(cable["registered"] and not cable["installed"]))
-    v = getattr(roles, "voice", None)
-    k = getattr(roles, "keytap", None)
-    return {
-        "running": bool(roles and roles.running),
-        "remote_addr": cfg.get("remote_addr"),
-        "voice": {
-            "mode": (cfg.get("voice") or {}).get("mode", "hold"),
-            "key": (cfg.get("voice") or {}).get("key", "RALT"),
-            "mods": (cfg.get("voice") or {}).get("mods", []),
-            "ready": bool(v and v.voice.ready),
-            "connected": bool(v and v.connected),
-            "note": ((v.voice.error or v.note) if v else i18n.L("未启动", "Not started")),
-        },
-        "keys": {
-            "ready": bool(k and k.ready),
-            "note": (k.note if k else (i18n.L("未安装 frida", "frida not installed")
-                                       if not d["ok"]
-                                       else i18n.L("未启动", "Not started"))),
-            "blocked_count": len(getattr(k, "blocked_usages", []) or []),
-        },
+    environment = {
         "deps": d,
         "autostart": autostart_state(),
         "qwen_flag": qwen_flag_state(),
@@ -277,6 +288,9 @@ def state_snapshot(cfg, roles=None):
                                        else i18n.L("系统 Python", "system Python")))},
         "home": HERE,          # 界面会显示它 —— 防止"跑的是另一份副本"这种事故
     }
+    if roles is not None:
+        roles._environment = environment
+    return _with_live_state(environment, cfg, roles)
 
 
 # ============================================================ 后台任务

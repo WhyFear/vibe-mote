@@ -10,6 +10,8 @@ from voice import ToggleSession, VoiceRole
 
 
 CAPS = bytes.fromhex("0b0100020300f70100")
+REQUEST_CAPS = bytes.fromhex("0b0100020000f70100")
+SEARCH = b"\x08"
 RELEASE = bytes((0x00, 0x02))
 
 
@@ -104,6 +106,114 @@ class VoiceToggleTest(unittest.IsolatedAsyncioTestCase):
         self.role.voice.tap.assert_not_called()
         self.toggle.audio(b"\x01")
         self.role.voice.tap.assert_called_once()
+
+    async def test_native_request_is_a_toggle_not_a_double_click(self):
+        self.toggle.status(REQUEST_CAPS)
+        self.toggle.status(SEARCH)
+        await self.toggle.poll()
+        self.assertEqual(self.commands, [b"\x0c\x00"])
+        self.toggle.status(start(0, physical=False))
+        self.toggle.audio(b"\x02")
+        self.toggle.status(RELEASE)
+        self.clock += 1.5
+        await self.toggle.poll()
+        self.assertEqual(self.toggle.phase, "streaming")
+        self.role.voice.tap.assert_called_once()
+        self.toggle.status(SEARCH)
+        await self.toggle.poll()
+        self.assertEqual(self.commands, [b"\x0c\x00", b"\x0d\x00"])
+        self.toggle.status(b"\x00\x00")
+        await self.toggle.poll()
+        self.assertEqual(self.toggle.phase, "idle")
+        self.assertEqual(self.role.voice.tap.call_count, 2)
+
+    async def test_second_request_can_cancel_immediately_before_audio(self):
+        self.toggle.status(REQUEST_CAPS)
+        self.toggle.status(SEARCH)
+        await self.toggle.poll()
+        self.toggle.status(SEARCH)
+        self.toggle.status(start(0, physical=False))
+        self.toggle.audio(b"\x02")
+        await self.toggle.poll()
+        self.assertEqual(self.commands, [b"\x0c\x00", b"\x0d\x00"])
+        self.role.voice.tap.assert_not_called()
+
+    async def test_pre_caps_search_is_consumed_once_after_htt_negotiation(self):
+        self.toggle.status(SEARCH)
+        await self.toggle.negotiate()
+        self.toggle.status(CAPS)
+        self.toggle.status(CAPS)
+        await self.toggle.poll()
+        self.assertEqual(self.commands, [ToggleSession.CAPS, b"\x0c\x00"])
+        self.assertEqual(self.role.sessions, 1)
+        self.role.voice.tap.assert_not_called()
+
+    async def test_ambiguous_early_gestures_and_idle_release_do_not_start(self):
+        for messages in ((SEARCH, SEARCH), (SEARCH, start(1)), (RELEASE,),
+                         (b"\x08\xff",), (start(1), start(2), RELEASE)):
+            with self.subTest(messages=messages):
+                t = ToggleSession(self.role, self.client, self.control)
+                for event in messages:
+                    t.status(event)
+                t.status(CAPS)
+                t.status(RELEASE)
+                await t.poll()
+                self.assertEqual(self.commands, [])
+                self.assertFalse(self.role._active)
+
+    async def test_pending_search_expires_and_never_opens_after_stop(self):
+        self.toggle.status(SEARCH)
+        self.clock += self.toggle.AUDIO_TIMEOUT + .01
+        self.toggle.status(REQUEST_CAPS)
+        await self.toggle.poll()
+        self.assertEqual(self.commands, [])
+        self.toggle.status(SEARCH)
+        self.role.stop_flag.set()
+        await self.toggle.poll()
+        self.assertEqual(self.commands, [])
+        self.role.voice.tap.assert_not_called()
+
+    async def test_late_caps_cannot_turn_a_legacy_session_into_search(self):
+        self.toggle.status(CAPS)
+        self.toggle.status(REQUEST_CAPS)
+        self.toggle.status(SEARCH)
+        await self.toggle.poll()
+        self.assertFalse(self.role._active)
+        self.assertEqual(self.commands, [])
+
+    async def test_wake_release_requires_first_unambiguous_signal_and_prompt_htt_caps(self):
+        for messages in ((RELEASE, RELEASE, CAPS), (b"\x00\x00", RELEASE, CAPS),
+                         (RELEASE, REQUEST_CAPS), (CAPS, RELEASE), (b"\x00\x02\x00", CAPS),
+                         (start(2), start(3), RELEASE, CAPS), (RELEASE, b"\x0b")):
+            with self.subTest(messages=messages):
+                t = ToggleSession(self.role, self.client, self.control)
+                t.now = lambda: self.clock
+                t.wake_deadline = self.clock + 2
+                for msg in messages:
+                    t.status(msg)
+                await t.poll()
+                self.assertFalse(self.role._active)
+                self.assertEqual(self.commands, [])
+        self.toggle.wake_deadline = self.clock + 2
+        self.toggle.status(RELEASE)
+        self.clock += 2.1
+        self.toggle.status(CAPS)
+        await self.toggle.poll()
+        self.assertEqual(self.commands, [])
+
+    async def test_unclaimed_audio_disables_release_recovery(self):
+        for before in (True, False):
+            t = ToggleSession(self.role, self.client, self.control)
+            t.wake_deadline = t.now() + 2
+            if before:
+                t.audio(b"\x00")
+            t.status(RELEASE)
+            if not before:
+                t.audio(b"\x00")
+            t.status(CAPS)
+            await t.poll()
+            self.assertEqual(self.commands, [])
+            self.assertFalse(self.role._active)
 
     async def test_press_and_release_before_caps_request_can_reopen(self):
         self.press(3)
@@ -269,6 +379,28 @@ class VoiceToggleTest(unittest.IsolatedAsyncioTestCase):
 
 
 class VoiceToggleConfigTest(unittest.TestCase):
+    def test_status_event_reuses_environment_but_refreshes_live_state(self):
+        import app_runtime as runtime
+        roles = runtime.Roles({"voice": {"mode": "toggle"}})
+        roles.voice = SimpleNamespace(voice=SimpleNamespace(ready=True, error=""),
+                                      connected=False, note="waiting")
+        with patch.object(runtime, "deps_state", return_value={"ok": True}), \
+                patch.object(runtime, "cable_state", return_value={"registered": True, "installed": True}), \
+                patch.object(runtime, "frida_leftovers", return_value={"services": 3}) as check, \
+                patch.object(runtime.BUS, "push") as push:
+            roles._on_event("status")
+            check.assert_not_called()
+            initial = runtime.state_snapshot(roles.cfg, roles)
+            roles.voice.note = "active"
+            roles.voice.connected = True
+            roles._on_event("status")
+            current = push.call_args.args[0]["state"]
+            self.assertEqual(initial["voice"]["note"], "waiting")
+            self.assertTrue(current["voice"]["connected"])
+            self.assertEqual(current["voice"]["note"], "active")
+            self.assertEqual(current["frida_leftovers"], initial["frida_leftovers"])
+            check.assert_called_once()
+
     def test_invalid_shortcut_keeps_the_configured_mode(self):
         voice = VoiceRole(Mock(), voice_spec={"mode": "toggle", "key": ""}).voice
         self.assertEqual(voice.mode, "toggle")

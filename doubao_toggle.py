@@ -121,6 +121,7 @@ def capture_snapshot(pid):
 
 class DoubaoToggle:
     START_TIMEOUT = 3.0
+    EMPTY_RECHECK_TIMEOUT = 0.5
 
     def __init__(self, bridge, *, keyboard=False):
         self.bridge = bridge
@@ -189,6 +190,7 @@ class DoubaoToggle:
                 active = await self._read()
                 if len(active) == 1 and (self.keyboard or self.bridge.key_events > key_events):
                     self.identity = next(iter(active))
+                    self._next_poll = 0
                     self.error = ""
                     return delivered and can_start()
                 if len(active) > 1:
@@ -209,24 +211,54 @@ class DoubaoToggle:
             return False
 
     async def observe(self):
-        if self.identity is None:
+        identity = self.identity
+        if identity is None:
             return False
-        if not self.bridge.ready or self.generation is not self.bridge.session:
+
+        def still_ours():
+            if self.identity != identity:
+                return False
+            if (self.bridge.ready and self.generation is self.bridge.session
+                    and self.bridge.pid == identity[2]):
+                return True
             self.identity = None
             self.error = i18n.L("豆包连接已变化，放弃本段停止请求", "Doubao connection changed; stop request abandoned")
+            return False
+
+        if not still_ours():
             return False
         now = asyncio.get_running_loop().time()
         if now < self._next_poll:
             return True
         self._next_poll = now + 0.5
         try:
-            if await self._read() == {self.identity}:
+            active = await self._read()
+            if not still_ours():
+                return False
+            if not active:
+                # 仅复核空快照一次。辅助进程本身另有硬超时，复核不会发送快捷键。
+                active = await asyncio.wait_for(self._read(), self.EMPTY_RECHECK_TIMEOUT)
+                if not still_ours():
+                    return False
+            if active == {identity}:
                 return True
             self.identity = None
-            self.error = i18n.L("豆包本段录音已结束或被替换", "Doubao capture ended or was replaced")
+            if not active:
+                self.error = i18n.L("豆包本段录音已结束（两次均未检测到录音）",
+                                    "Doubao capture ended (no recording on two checks)")
+            elif len(active) == 1:
+                self.error = i18n.L("豆包本段录音已被替换", "Doubao capture was replaced")
+            else:
+                self.error = i18n.L("豆包存在多个录音会话，已停止传送", "Multiple Doubao captures detected, streaming stopped")
         except Exception as exc:
+            if not still_ours():
+                return False
             self.identity = None
             self.manual_finish = True
+            if isinstance(exc, asyncio.TimeoutError):
+                self.error = i18n.L("豆包录音复核超时，请检查是否仍在听写",
+                                    "Doubao capture recheck timed out. Check whether dictation is still active.")
+                return False
             self.error = i18n.L(f"无法确认录音归属，请在豆包手动结束：{exc}",
                                  f"Capture ownership unknown; finish in Doubao manually: {exc}")
         return False

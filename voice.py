@@ -273,6 +273,7 @@ class VoiceKey:
 class ToggleSession:
     """One point-and-release dictation session at a time on an existing ATVV connection."""
 
+    # 声明支持的交互能力，以遥控器实际返回的模式为准。
     CAPS = b"\x0a\x01\x00\x00\x03\x03"
     AUDIO_TIMEOUT = 2.0
     KEEPALIVE = 4.0
@@ -292,10 +293,14 @@ class ToggleSession:
         self.wake = asyncio.Event()
         self.now = asyncio.get_running_loop().time
         self.capable = None if self.can_write else False
+        self.on_request = False
         self.caps_due = None
         self.pending_press = None
         self.pending_press_due = 0.0
         self.pending_release = False
+        self.wake_deadline = 0.0
+        self.wake_release = False
+        self.last_signal = None
         self.phase = "idle"
         self.stream_id = None
         self.last_press_id = None
@@ -346,25 +351,46 @@ class ToggleSession:
 
     def status(self, data):
         op = data[0]
+        if op in (0x00, 0x04, 0x08):
+            # 0x02 专指松开语音键，也可能出现在一段听写结束后。
+            # 只容许休眠唤醒后、协商前唯一的一次松开。其他信号使该候选失效。
+            now = self.now()
+            self.wake_release = (self.capable is None and self.last_signal is None
+                                 and data == b"\x00\x02" and now < self.wake_deadline)
+            self.last_signal = now
         if op == 0x0B:
+            if self.capable is not None or self.exiting:
+                return  # 迟到的响应不能切换已协商的按键语义。
             self.caps_due = None
             self.wake.set()
             pending_press, self.pending_press = self.pending_press, None
             self.capable = (self.can_write and len(data) >= 7 and data[1:3] == b"\x01\x00"
-                            and bool(data[3] & 0x02) and data[4] == 0x03)
+                            and bool(data[3] & 0x02) and data[4] in (0x00, 0x03))
+            self.on_request = self.capable and data[4] == 0
             self.role._log(f"语音：点按 ATVV CAPS {data.hex()}")
             if self.phase == "idle" and not self.exiting:
                 if self.capable:
-                    self.role._log("语音：就绪 —— 点按模式，按一次开始，再按一次结束")
+                    protocol = "按需开麦" if self.on_request else "松手续流"
+                    self.role._log(f"语音：就绪 —— 点按模式（{protocol}），按一次开始，再按一次结束")
                     self.note(i18n.L("点按就绪 · 按语音键开始", "Toggle ready · press to start"))
-                    if pending_press and self.now() < self.pending_press_due:
+                    if (self.wake_release and not self.on_request and not self.received_frames
+                            and self.now() < self.wake_deadline and self.can_start()):
+                        self.role._log("语音：休眠重连时只收到首次语音键松开，补一次点按")
+                        self.start_press(0x02, None)
+                    elif pending_press and self.now() < self.pending_press_due:
                         self.start_press(*pending_press)
                         if self.pending_release and self.phase == "holding":
                             self.reopen_stream(self.now() + self.AUDIO_TIMEOUT)
                         self.wake.set()
                 else:
-                    self.note(i18n.L("点按需要 ATVV 1.0、16 kHz 和按住说话能力",
-                                     "Toggle requires ATVV 1.0, 16 kHz and hold-to-talk support"))
+                    self.note(i18n.L("点按需要 ATVV 1.0、16 kHz 和按需或按住说话能力",
+                                     "Toggle requires ATVV 1.0, 16 kHz and on-request or hold-to-talk support"))
+        elif data == b"\x08":
+            # START_SEARCH 是这支遥控器发来的 ATVV 通知，不接受系统搜索键。
+            if self.capable is None or self.on_request:
+                self.role._log("语音：点按 ATVV START_SEARCH")
+                self.button_press(0x02, None)
+                self.wake.set()
         elif op == 0x04 and len(data) >= 4:
             self.audio_started(data[1], data[2], data[3])
         elif op == 0x00 and len(data) >= 2:
@@ -382,32 +408,40 @@ class ToggleSession:
             self.role._log(f"语音：点按 ATVV MIC_OPEN_ERROR {data.hex()}")
             self.finish(i18n.L("遥控器拒绝续流", "Remote refused to reopen the microphone"))
 
-    def audio_started(self, reason, codec, stream_id):
-        self.role._log(f"语音：点按 ATVV START reason={reason:#04x} codec={codec:#04x} "
-                       f"stream={stream_id} rx={self.received_frames}")
-        if reason == 0x03 and 1 <= stream_id <= 0x80:
+    def button_press(self, codec, stream_id):
+        """HTT supplies a physical stream. START_SEARCH requests a software stream."""
+        if stream_id is not None:
             if stream_id == self.last_press_id:
                 return
             self.last_press_id = stream_id
             if self.phase == "closing":
                 self.stream_id = stream_id
                 self.close_pending.add(stream_id)
-            elif self.phase != "idle":
+        if self.phase == "closing" or not self.can_start():
+            return
+        if self.phase != "idle":
+            if stream_id is not None:
                 self.stream_id = stream_id
-                self.finish(i18n.L("点按结束", "Finished by remote button"))
-            elif self.capable:
-                self.start_press(codec, stream_id)
-            elif self.capable is None and self.can_start():
-                # A press can arrive as soon as status notifications are subscribed.
-                now = self.now()
-                if self.pending_press and now < self.pending_press_due:
-                    self.pending_press = None
-                else:
-                    self.pending_press = (codec, stream_id)
-                    self.pending_press_due = now + self.AUDIO_TIMEOUT
-                    if self.caps_due is not None:
-                        self.pending_press_due = min(self.pending_press_due, self.caps_due)
-                    self.pending_release = False
+            self.finish(i18n.L("点按结束", "Finished by remote button"))
+        elif self.capable:
+            self.start_press(codec, stream_id)
+        elif self.capable is None:
+            # Two distinct presses during negotiation cancel one another.
+            now = self.now()
+            if self.pending_press and now < self.pending_press_due:
+                self.pending_press = None
+            else:
+                self.pending_press = (codec, stream_id)
+                self.pending_press_due = now + self.AUDIO_TIMEOUT
+                if self.caps_due is not None:
+                    self.pending_press_due = min(self.pending_press_due, self.caps_due)
+                self.pending_release = False
+
+    def audio_started(self, reason, codec, stream_id):
+        self.role._log(f"语音：点按 ATVV START reason={reason:#04x} codec={codec:#04x} "
+                       f"stream={stream_id} rx={self.received_frames}")
+        if reason == 0x03 and 1 <= stream_id <= 0x80 and not self.on_request:
+            self.button_press(codec, stream_id)
         elif reason == 0x00 and stream_id == 0 and self.can_write:
             if self.phase == "opening" and not self.open_pending and self.now() < self.audio_due:
                 if self.stream_id != 0:
@@ -435,6 +469,8 @@ class ToggleSession:
             self.phase = "holding"
             self.started_at = self.now()
             self.audio_due = self.started_at + self.AUDIO_TIMEOUT
+            if stream_id is None:
+                self.reopen_stream(self.audio_due)
             self.reset_decoder()
             self.role._session_frames = 0
             self.role.sessions += 1
@@ -626,6 +662,9 @@ class ToggleSession:
                                                " · Mic close unconfirmed, reconnecting")
                 await self.complete()
         elif self.phase == "opening" and self.open_pending:
+            if not self.can_start() or not self.client.is_connected:
+                self.finish(i18n.L("已取消开麦", "Microphone request cancelled"))
+                return
             self.open_pending = False
             await self.write_in_session(b"\x0c\x00")
         elif self.phase == "streaming":
@@ -676,6 +715,7 @@ class VoiceRole(threading.Thread):
     # 仅 Windows 已连接、ATVV 初始化失败时使用。首次失败立即绕过服务缓存。
     ONLINE_RETRIES = (0, 1, 3)
     SETUP_TIMEOUT = 12.0
+    WAKE_MIN_OFFLINE = 5.0
 
     def __init__(self, on_event, addr=ADDR_DEFAULT, audio=None, voice_spec=None,
                  relay=True):
@@ -704,6 +744,8 @@ class VoiceRole(threading.Thread):
         self._watch = None
         self._client = None
         self._toggle = None
+        self._idle_before_drop = False
+        self._wake_deadline = 0.0
 
     # ---------- 对外 ----------
     def _wake_monitor(self):
@@ -970,21 +1012,26 @@ class VoiceRole(threading.Thread):
             # 先注册再读当前状态，覆盖启动时已连接以及恰好在注册时上线的情况。
             token = device.add_connection_status_changed(on_link)
             failures = 0
-            waiting = False
+            waiting_since = None
+            self._idle_before_drop = False
+            loop = asyncio.get_running_loop()
             retry_at = 0
             while not self.stop_flag.is_set() and self.addr == addr:
                 changed.clear()
-                if dropped.is_set() or self.voice_spec != self.voice.spec:
+                if self.voice_spec != self.voice.spec:
+                    self._idle_before_drop = False
+                    failures = 0
+                if dropped.is_set():
                     dropped.clear()
                     failures = 0
                 await self._apply_voice_spec()
                 if not online():
                     failures = 0
-                    if not waiting:
+                    if waiting_since is None:
+                        waiting_since = loop.time()
                         self._offline(i18n.L("等待 Windows 连接遥控器（按任意键唤醒）",
                                              "Waiting for Windows to connect the remote. Press any button to wake it."))
                         self._log("语音：" + self.note)
-                        waiting = True
                     # 在休眠时准备输入法，避免唤醒后才冷启动豆包助手。
                     await self._prepare_voice_key()
                     await changed.wait()
@@ -993,7 +1040,13 @@ class VoiceRole(threading.Thread):
                 if not failures:
                     self._log("语音：Windows 已连接遥控器，正在初始化 ATVV")
                     started = time.monotonic()
-                    waiting = False
+                    # 启动、短暂闪断、录音中掉线、同一次上线的重试都不补松手。
+                    self._wake_deadline = 0.0
+                    if (self._idle_before_drop and waiting_since is not None
+                            and loop.time() - waiting_since >= self.WAKE_MIN_OFFLINE):
+                        self._wake_deadline = loop.time() + ToggleSession.AUDIO_TIMEOUT
+                    waiting_since = None
+                    self._idle_before_drop = False
                 if failures > len(self.ONLINE_RETRIES):
                     self._offline(i18n.L("语音初始化失败，请重启客户端或等待遥控器重新连接",
                                          "Voice setup failed. Restart the client or reconnect the remote."))
@@ -1068,6 +1121,10 @@ class VoiceRole(threading.Thread):
 
     async def _end_session(self, addr):
         toggle, self._toggle = self._toggle, None
+        self._idle_before_drop = bool(
+            toggle and self.connected and toggle.phase == "idle" and not self._active
+            and (toggle.last_signal is None or toggle.now() - toggle.last_signal >= toggle.AUDIO_TIMEOUT)
+            and self.addr == addr and self.voice_spec == self.voice.spec)
         try:
             if toggle:
                 if self.stop_flag.is_set():
@@ -1143,6 +1200,8 @@ class VoiceRole(threading.Thread):
             self.sink.reset()
 
         toggle = self._toggle = ToggleSession(self, client, ctl) if self.voice.mode == "toggle" else None
+        if toggle and cached:
+            toggle.wake_deadline = self._wake_deadline
 
         def on_status(_c, data: bytearray):
             if data and self._client is client and not disconnected.is_set():
@@ -1165,9 +1224,13 @@ class VoiceRole(threading.Thread):
                 except Exception:
                     pass
 
-        # 音频订阅必须先于状态订阅，避免丢掉起始帧
+        # 点按先接收按键信号，覆盖启用音频通知期间的首次按下和松开。
+        # 按住说话仍先接收音频，避免漏掉开头的帧。
+        if toggle:
+            await client.start_notify(status, on_status)
         await client.start_notify(audio, on_audio)
-        await client.start_notify(status, on_status)
+        if not toggle:
+            await client.start_notify(status, on_status)
         if toggle:
             await toggle.negotiate()
             while toggle.capable is None and client.is_connected and not disconnected.is_set():

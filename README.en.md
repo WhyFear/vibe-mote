@@ -101,6 +101,9 @@ Press the remote's voice button once to start and again to submit. The preset re
 Set the microphone in Doubao to `CABLE Output`. The keyboard helper uses the system's .NET 10.0.14 x64 runtime and an existing USB/IP controller.
 To build the helper from source with a .NET 10 SDK, see `python keyboard/build.py --help`.
 
+In toggle mode, tap and release the voice button, wait for Doubao to start listening, then speak. Tap again when you finish. The app opens the microphone on request if the remote confirms that mode. On a hold-to-talk remote, it resumes the audio stream after you release the button.
+If a recording briefly disappears from the list of active sessions, the app checks once more. It continues only with the same recording and never restarts dictation that Doubao has ended.
+
 Saved **Windows x64, Doubao 1.0.0.23** configurations use the legacy adapter. Hold mode uses Right Alt
 and `CABLE Output`. It uses frida from `requirements-keys.txt` to hook `ImeService.exe` after
 validating its SHA-256 and callback bytes. Hold mode has passed user device testing.
@@ -361,7 +364,7 @@ The "Logs" page is a live stream; when reporting a bug, just paste that section.
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| Waiting for Windows to connect the remote | The remote is asleep or Windows has not connected yet | Press a direction button to wake it. Voice setup starts when Windows reports a connection. The app does not scan or poll for a connection while the remote sleeps |
+| Waiting for Windows to connect the remote | The remote is asleep or Windows has not connected yet | In toggle mode, tap the voice button to wake the remote. If dictation has not started by the time voice is ready, tap it again. You can also wake the remote with a direction button and wait for voice to be ready before tapping the voice button. The app waits for a Windows notification without scanning or polling while the remote sleeps |
 | Logs are flooded with `missing ATVV characteristic` | Another client is holding the Bluetooth channel | Close the other client, then click "Restart" |
 | **Every microphone level reads 0 / no audio gets in** (both the laptop mic array and the remote) | **The system default recording device was set to `CABLE Output`** and nothing feeds CABLE Input, so every program that uses the default microphone receives pure silence | Set the default input back to the **real microphone** under Settings → System → Sound → Input (the virtual cable should only appear in the **IME tool own** microphone setting). Click Settings → Diagnostics → **Microphone self-check**: it prints the default device and the measured peak, which shows immediately whether this is the cause |
 | Pressing the voice button does nothing | Qianwen's "allow injection" is off | Click that button on the "Voice" page |
