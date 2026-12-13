@@ -36,6 +36,7 @@ ADDR_DEFAULT = ""
 ATVV_CTL = "ab5e0002"
 ATVV_AUDIO = "ab5e0003"
 ATVV_STATUS = "ab5e0004"
+ATVV_SERVICE = "ab5e0001-5a21-4f05-bc7d-af01f617b664"
 
 
 def pairing_hint(name, text):
@@ -347,6 +348,7 @@ class ToggleSession:
         op = data[0]
         if op == 0x0B:
             self.caps_due = None
+            self.wake.set()
             pending_press, self.pending_press = self.pending_press, None
             self.capable = (self.can_write and len(data) >= 7 and data[1:3] == b"\x01\x00"
                             and bool(data[3] & 0x02) and data[4] == 0x03)
@@ -671,6 +673,10 @@ class ToggleSession:
 class VoiceRole(threading.Thread):
     """独立线程里跑一个 asyncio 事件循环，保持 ATVV 长连接。"""
 
+    # 仅 Windows 已连接、ATVV 初始化失败时使用。首次失败立即绕过服务缓存。
+    ONLINE_RETRIES = (0, 1, 3)
+    SETUP_TIMEOUT = 12.0
+
     def __init__(self, on_event, addr=ADDR_DEFAULT, audio=None, voice_spec=None,
                  relay=True):
         super().__init__(daemon=True, name="VoiceRole")
@@ -683,14 +689,13 @@ class VoiceRole(threading.Thread):
         self.voice_spec = voice_spec or {"mode": "hold", "key": "RALT", "mods": []}
         self.voice = VoiceKey(self.voice_spec)
         self.stop_flag = threading.Event()
-        self._poke = threading.Event()      # 遥控器有按键活动 → 立刻重试连接
+        self._wakeup = None
         self.sink = None
         self.relay_obj = None
         self.connected = False
         self.note = i18n.L("未启动", "Not started")
         self.sessions = 0
         self.frames = 0
-        self.misses = 0
         self._session_frames = 0
         self._active = False
         self._cable_warned = False
@@ -701,14 +706,10 @@ class VoiceRole(threading.Thread):
         self._toggle = None
 
     # ---------- 对外 ----------
-    def poke(self):
-        """遥控器刚有按键活动 —— 现在它醒着，立刻重试一次连接。
-
-        为什么关键：BLE 外设只在刚醒的一小段时间里能被连上（之后又睡，
-        或被系统 HID 拿走那唯一的连接），而失败退避最长要等 45 秒 ——
-        靠"等"就把窗口全错过去了。按键钩子（keys.KeyTap.on_activity）负责叫醒这里。
-        """
-        self._poke.set()
+    def _wake_monitor(self):
+        wake = self._wakeup
+        if wake:
+            wake()
 
     def set_addr(self, addr):
         """遥控器蓝牙地址热更新。
@@ -721,10 +722,7 @@ class VoiceRole(threading.Thread):
         if new == (self.addr or "").strip():
             return False
         self.addr = new
-        self._addr_warned = False
-        self._no_addr = not new
-        self._fails = 0
-        self.poke()                      # 停止退避，马上按新地址试一次
+        self._wake_monitor()
         return True
 
     def _emit(self, kind, payload=None):
@@ -737,8 +735,9 @@ class VoiceRole(threading.Thread):
         self._emit("log", msg)
 
     def set_voice_spec(self, spec):
-        if spec:
+        if spec and spec != self.voice_spec:
             self.voice_spec = dict(spec)
+            self._wake_monitor()
 
     async def _apply_voice_spec(self):
         if self.voice_spec != self.voice.spec:
@@ -899,187 +898,226 @@ class VoiceRole(threading.Thread):
             await asyncio.sleep(0.05)
 
     # ---------- 连接 ----------
-    async def _try_connect(self, device, on_disconnect):
-        from bleak import BleakClient
-
-        client = BleakClient(device, disconnected_callback=on_disconnect, timeout=10.0,
-                             winrt={"use_cached_services": False})
-        self._client = client
-        try:
-            # 等 Bleak 完成 WinRT 的超时清理，再扫描或创建下一条连接。
-            await client.connect()
-        except (TimeoutError, asyncio.TimeoutError):
-            self._log("语音：连接超时 —— 遥控器可能在休眠")
-        except Exception as e:
-            self._log(f"语音：连接失败 {type(e).__name__}: {e}")
-        else:
-            return client
-        await self._close_current()
-        return None
-
-    async def _close_current(self):
-        """释放当前 GATT 会话和订阅。"""
-        c, self._client = self._client, None
-        if c is None:
-            return
-        try:
-            await c.disconnect()
-        except Exception as e:
-            self._log(f"语音：关闭连接失败 {type(e).__name__}: {e}")
+    def _offline(self, note):
+        self.note = note
+        self._emit("status", {"connected": False, "note": note})
 
     async def _loop_sessions(self):
+        loop = asyncio.get_running_loop()
         while not self.stop_flag.is_set():
-            await self._apply_voice_spec()
-            await self._prepare_voice_key()
+            # 每个地址单独持有事件。已排队的 WinRT 回调只能唤醒旧的等待者。
+            changed = asyncio.Event()
+
+            def signal(event=changed):
+                try:
+                    loop.call_soon_threadsafe(event.set)
+                except RuntimeError:  # 线程已退出
+                    pass
+
+            self._wakeup = signal
             addr = self.addr
             try:
-                await self._session()
-            except asyncio.CancelledError:
-                raise
-            except (ImportError, ModuleNotFoundError) as e:
-                # 依赖没装：每 3 秒重试一万次也没用，只会把日志刷爆。
-                # 明确停下来说清楚该干什么。
-                self.note = i18n.L(
-                    f"缺依赖（{e}）—— 装完依赖重启客户端即可",
-                    f"Missing dependency ({e}) — install dependencies, then restart the client")
-                self._emit("status", {"connected": False, "note": self.note})
-                self._log(f"语音：{self.note}；本角色已停止（不会反复重试）")
+                if not (addr or "").strip():
+                    self._offline(i18n.L("还没填遥控器蓝牙地址（到设置页扫描一次）",
+                                         "No remote address yet (scan it on the Settings page)"))
+                    self._log("语音：" + self.note)
+                    if not self.stop_flag.is_set():
+                        await changed.wait()
+                    continue
+                await self._watch_remote(addr, changed, signal)
+            except ImportError as e:
+                self._offline(i18n.L(f"缺依赖（{e}）—— 装完依赖重启客户端即可",
+                                     f"Missing dependency ({e}) — install it and restart the client"))
+                self._log("语音：" + self.note)
                 return
             except Exception as e:
-                self._log(f"语音：连接异常 {type(e).__name__}: {e}")
-                hint = pairing_hint(type(e).__name__, str(e))
-                if hint and hint != getattr(self, "_last_hint", None):
-                    self._last_hint = hint
-                    self._log(hint)
+                # 例如刚开机蓝牙电台尚未就绪。只重建 Windows 监听，不探测 GATT。
+                self._offline(i18n.L("无法监听遥控器，请检查蓝牙和配对",
+                                     "Cannot monitor the remote. Check Bluetooth and pairing."))
+                self._log(f"语音：Windows 连接监听失败 {type(e).__name__}: {e}")
+                if not self.stop_flag.is_set() and addr == self.addr:
+                    try:
+                        await asyncio.wait_for(changed.wait(), 15)
+                    except asyncio.TimeoutError:
+                        pass
             finally:
-                toggle, self._toggle = self._toggle, None
-                try:
-                    if toggle:
-                        if self.stop_flag.is_set():
-                            note = i18n.L("客户端已停止", "Client stopped")
-                        elif addr != self.addr or self.voice_spec != self.voice.spec:
-                            note = i18n.L("语音配置已切换", "Voice settings changed")
-                        else:
-                            note = i18n.L("遥控器连接已中断", "Remote connection interrupted")
-                        await toggle.shutdown(note)
-                finally:
-                    self.connected = False
-                    if self._active:
-                        self._active = False
-                        self._emit("key", {"id": "voice", "down": False})
-                    self.voice.release()
-                    await self._close_current()
-            if self.stop_flag.is_set():
-                break
-            self._emit("status", {"connected": False, "note": self.note})
-            if addr != self.addr or self.voice_spec != self.voice.spec:
-                continue
-            # 语音订阅成功才重置退避，避免 Windows 蓝牙栈积压重复请求。
-            if getattr(self, "_no_addr", False):
-                # 还没填遥控器地址：这不是"连不上"，别拿它刷"已连续 N 次没连上"
-                # （新用户首启会看到这条，容易误读成程序坏了）。
-                fails = getattr(self, "_fails", 0)
-                delay = 10.0
-            else:
-                fails = 0 if getattr(self, "_session_ok", False) else getattr(self, "_fails", 0) + 1
-                self._fails = fails
-                delay = min(3.0 * (2 ** min(fails, 4)), 45.0)
-                if fails >= 8 and fails % 8 == 0:
-                    self._log(f"语音：已连续 {fails} 次没连上，退避到 {delay:.0f} 秒；"
-                              f"若一直这样，关开一次蓝牙开关再重试")
-            # 等退避，但遥控器一有按键活动就立刻重试（那会儿它刚醒，成功率最高）
-            end = time.time() + delay
-            while (time.time() < end and not self.stop_flag.is_set()
-                   and not self._poke.is_set()):
-                await asyncio.sleep(0.2)
-            if self._poke.is_set():
-                self._poke.clear()
-                self._log("语音：遥控器有按键活动 —— 不再退避，立刻重试连接")
+                self._wakeup = None
 
-    async def _device_with_details(self):
-        """不靠广播拿到设备对象，塞进 BLEDevice.details。
+    async def _watch_remote(self, addr, changed, signal):
+        from winrt.windows.devices.bluetooth import BluetoothConnectionStatus, BluetoothLEDevice
 
-        为什么必须这么做（真机实测）：BLE 外设只接受**一个**连接。Windows 的 HID
-        栈一旦拿住遥控器，它就不再广播 —— 同一秒里"按键能进 Windows、扫描却什么都
-        看不到"。而原来的流程是「details=None 硬连 → 扫广播 → 再连」，于是只要
-        HID 拿着连接，**扫不到就永远连不上**，一卡就是一整晚（重启程序、重启电脑都
-        治不好，因为开机自启起来立刻又进这个循环）。
+        number = int(addr.replace(":", "").replace("-", ""), 16)
+        device = await asyncio.wait_for(BluetoothLEDevice.from_bluetooth_address_async(number), 3)
+        if device is None:
+            raise RuntimeError("Windows 未找到已配对的遥控器")
 
-        Windows 自己有配对记录，`FromBluetoothAddressAsync` 拿设备对象**不需要广播**，
-        把对象塞进 details 后 bleak 就能直接连（实测这一步能走到真正的 connect）。
-        """
+        # 同一轮循环可能先后收到断开和上线。即使最终读到在线，也要淘汰旧会话。
+        dropped = threading.Event()
+
+        def on_link(sender, _):
+            try:
+                if sender.connection_status != BluetoothConnectionStatus.CONNECTED:
+                    dropped.set()
+            except (OSError, RuntimeError):
+                dropped.set()
+            signal()
+
+        def online():
+            return not dropped.is_set() and device.connection_status == BluetoothConnectionStatus.CONNECTED
+
+        token = None
         try:
-            from winrt.windows.devices.bluetooth import BluetoothLEDevice
-            from bleak.backends.device import BLEDevice
-        except Exception:
-            return None
+            # 先注册再读当前状态，覆盖启动时已连接以及恰好在注册时上线的情况。
+            token = device.add_connection_status_changed(on_link)
+            failures = 0
+            waiting = False
+            retry_at = 0
+            while not self.stop_flag.is_set() and self.addr == addr:
+                changed.clear()
+                if dropped.is_set() or self.voice_spec != self.voice.spec:
+                    dropped.clear()
+                    failures = 0
+                await self._apply_voice_spec()
+                if not online():
+                    failures = 0
+                    if not waiting:
+                        self._offline(i18n.L("等待 Windows 连接遥控器（按任意键唤醒）",
+                                             "Waiting for Windows to connect the remote. Press any button to wake it."))
+                        self._log("语音：" + self.note)
+                        waiting = True
+                    # 在休眠时准备输入法，避免唤醒后才冷启动豆包助手。
+                    await self._prepare_voice_key()
+                    await changed.wait()
+                    continue
+
+                if not failures:
+                    self._log("语音：Windows 已连接遥控器，正在初始化 ATVV")
+                    started = time.monotonic()
+                    waiting = False
+                if failures > len(self.ONLINE_RETRIES):
+                    self._offline(i18n.L("语音初始化失败，请重启客户端或等待遥控器重新连接",
+                                         "Voice setup failed. Restart the client or reconnect the remote."))
+                    await changed.wait()
+                    continue
+                if failures:
+                    delay = retry_at - time.monotonic()
+                    if delay > 0:
+                        try:
+                            await asyncio.wait_for(changed.wait(), delay)
+                            continue
+                        except asyncio.TimeoutError:
+                            pass
+
+                await self._prepare_voice_key()
+                if (self.stop_flag.is_set() or self.addr != addr or self.voice_spec != self.voice.spec
+                        or not online()):
+                    continue
+                ok = await self._run_online(addr, online, changed, cached=not failures, started=started)
+                failures = 0 if ok or self.voice_spec != self.voice.spec else failures + 1
+                if 0 < failures <= len(self.ONLINE_RETRIES):
+                    retry_at = time.monotonic() + self.ONLINE_RETRIES[failures - 1]
+        finally:
+            try:
+                if token is not None:
+                    device.remove_connection_status_changed(token)
+            finally:
+                device.close()
+
+    async def _run_online(self, addr, online, changed, cached, started):
+        disconnected = asyncio.Event()
+
+        async def interrupted():
+            while True:
+                changed.clear()
+                if not online():
+                    disconnected.set()
+                    return
+                if (self.stop_flag.is_set() or self.addr != addr
+                        or (not self.connected and self.voice_spec != self.voice.spec)):
+                    return
+                await changed.wait()
+
+        # 初始化中掉线必须取消并等 Bleak 释放会话。已开始的录音仍走正常的关麦流程。
+        session = asyncio.create_task(self._session(addr, disconnected, cached, online, started))
+        control = asyncio.create_task(interrupted())
         try:
-            n = int(str(self.addr).replace(":", "").replace("-", ""), 16)
-        except Exception:
-            return None
-        try:
-            dev = await BluetoothLEDevice.from_bluetooth_address_async(n)
+            done, _ = await asyncio.wait((session, control), return_when=asyncio.FIRST_COMPLETED)
+            if control in done:
+                await control
+                if not self.connected:
+                    return False
+            await session
+            return self.connected
+        except ImportError:
+            raise
+        except asyncio.TimeoutError:
+            self._log("语音：ATVV 初始化超时")
+            return False
         except Exception as e:
-            self._log(f"语音：按地址取设备对象失败 {type(e).__name__}: {e}")
-            return None
-        if dev is None:
-            return None
-        h = "%012X" % int(dev.bluetooth_address)
-        mac = ":".join(h[i:i + 2] for i in range(0, 12, 2))
-        return BLEDevice(mac, dev.name or "Chromecast Remote", dev)
+            self._log(f"语音：ATVV 初始化或会话异常 {type(e).__name__}: {e}")
+            hint = pairing_hint(type(e).__name__, str(e))
+            if hint and hint != getattr(self, "_last_hint", None):
+                self._last_hint = hint
+                self._log(hint)
+            return False
+        finally:
+            control.cancel()
+            session.cancel()
+            await asyncio.gather(control, session, return_exceptions=True)
+            await self._end_session(addr)
 
-    async def _session(self):
-        from bleak import BleakScanner
+    async def _end_session(self, addr):
+        toggle, self._toggle = self._toggle, None
+        try:
+            if toggle:
+                if self.stop_flag.is_set():
+                    note = i18n.L("客户端已停止", "Client stopped")
+                elif addr != self.addr or self.voice_spec != self.voice.spec:
+                    note = i18n.L("语音配置已切换", "Voice settings changed")
+                else:
+                    note = i18n.L("遥控器连接已中断", "Remote connection interrupted")
+                await toggle.shutdown(note)
+        finally:
+            self.connected = False
+            if self._active:
+                self._active = False
+                self._emit("key", {"id": "voice", "down": False})
+            self.voice.release()
+            client, self._client = self._client, None
+            if client is not None:
+                try:
+                    await client.disconnect()
+                except Exception as e:
+                    self._log(f"语音：关闭连接失败 {type(e).__name__}: {e}")
+            if not self.stop_flag.is_set():
+                self._offline(self.note)
+
+    async def _subscribe(self, addr, disconnected, cached, online):
+        from bleak import BleakClient
         from bleak.backends.device import BLEDevice
 
-        self._session_ok = False
-        addr = self.addr
-        if not (addr or "").strip():
-            # 出厂默认地址是空的（不把开发机那支遥控器的地址写进公开仓库），
-            # 所以新用户第一次启动会走到这里：说清楚该干什么，别刷超时。
-            self._no_addr = True
-            if not getattr(self, "_addr_warned", False):
-                self._addr_warned = True
-                self._log("语音：还没填遥控器蓝牙地址 —— 到「设置」点「扫描」选中它，或直接粘贴地址")
-            self.note = i18n.L("还没填遥控器蓝牙地址（到设置页扫描一次）",
-                               "No remote address yet (scan it on the Settings page)")
-            return
-        self._no_addr = False
-        self._log(f"语音：连接遥控器 {addr} …")
-        dev = await self._device_with_details()
-        if dev is None:
-            dev = BLEDevice(addr, "Chromecast Remote", None)
+        if self.stop_flag.is_set() or self.addr != addr or not online():
+            return False
+
         loop = asyncio.get_running_loop()
-        disconnected = asyncio.Event()
 
         def on_disconnect(client):
             if client is self._client:
                 loop.call_soon_threadsafe(disconnected.set)
 
-        client = await self._try_connect(dev, on_disconnect)
-        if client is None and not self.stop_flag.is_set():
-            # 兜底：扫一次（只在设备正好在广播时有用；HID 拿着连接时它不会广播）
-            self._log("语音：直连没成，扫一次看它在不在广播（它平时不广播，属正常）…")
-            found = None
-            try:
-                found = await BleakScanner.find_device_by_address(addr, timeout=4.0)
-            except Exception as e:
-                self._log(f"语音：扫描异常 {type(e).__name__}: {e}")
-            if found is None:
-                self._log("语音：没扫到遥控器广播 —— 重试连接")
-            if not self.stop_flag.is_set():
-                client = await self._try_connect(found or dev, on_disconnect)
-
-        if client is None:
-            self.note = i18n.L(
-                "未连上（按一下遥控器任意键会重试；一直不行就点「重置蓝牙电台」）",
-                "Not connected (press any remote button to retry; if it keeps failing use "
-                "“Reset Bluetooth radio”)")
-            return
-        if self.stop_flag.is_set() or self.addr != addr:
-            return
-        self._log(f"语音：已连接遥控器 {addr}")
+        # WinRT 从 BLEDevice 的地址创建 requester。传字符串会触发 Bleak 隐式扫描。
+        device = BLEDevice(addr, "Chromecast Remote", None)
         self.note = i18n.L("正在连接语音服务…", "Connecting to the voice service…")
+        start = time.monotonic()
+        client = self._client = BleakClient(
+            device, disconnected_callback=on_disconnect, timeout=10.0,
+            services=[ATVV_SERVICE] if cached else None,
+            winrt={"use_cached_services": cached})
+        await client.connect()
+        if self.stop_flag.is_set() or self.addr != addr or disconnected.is_set() or not online():
+            return False
+        source = "优先缓存" if cached else "完整查询"
+        self._log(f"语音：ATVV 服务发现（{source}）耗时 {(time.monotonic() - start) * 1000:.0f} ms")
 
         chars, uuids = [], []
         for service in client.services:
@@ -1094,18 +1132,12 @@ class VoiceRole(threading.Thread):
 
         audio, status = find(ATVV_AUDIO), find(ATVV_STATUS)
         ctl = find(ATVV_CTL)
-        if not (audio and status):
-            self.misses += 1
+        if not (audio and status) or (self.voice.mode == "toggle" and not ctl):
             self.note = i18n.L("暂时读不到语音服务（ATVV）",
                                "Voice service (ATVV) is currently unavailable")
             self._log(f"语音：缺少 ATVV 特征（本次枚举到 {len(uuids)} 个服务："
                       f"{', '.join(uuids) or '空'}）")
-            if self.misses == 3:
-                self._log(i18n.L(
-                    "语音：连续 3 次读不到 ATVV，将继续重试。若一直未恢复，可点「重启整个客户端」。",
-                    "Voice: ATVV was missing three times. Retrying. If it stays unavailable, "
-                    "use “Restart the whole client”."))
-            return
+            return False
 
         if self.sink:
             self.sink.reset()
@@ -1116,7 +1148,7 @@ class VoiceRole(threading.Thread):
             if data and self._client is client and not disconnected.is_set():
                 if toggle:
                     toggle.status(bytes(data))
-                elif not self.stop_flag.is_set():
+                elif not self.stop_flag.is_set() and self.addr == addr:
                     self._on_status(bytes(data))
 
         def on_audio(_c, data: bytearray):
@@ -1138,6 +1170,14 @@ class VoiceRole(threading.Thread):
         await client.start_notify(status, on_status)
         if toggle:
             await toggle.negotiate()
+            while toggle.capable is None and client.is_connected and not disconnected.is_set():
+                toggle.wake.clear()
+                await toggle.poll()
+                if toggle.capable is None:
+                    await toggle.wait()
+            if not toggle.capable:
+                self._log("语音：" + self.note)
+                return False
         elif ctl:
             try:
                 await client.write_gatt_char(ctl, bytes([0x0A, 0x00, 0x04, 0x00, 0x01]),
@@ -1145,14 +1185,21 @@ class VoiceRole(threading.Thread):
             except Exception as e:
                 self._log(f"语音：GET_CAPS 发送失败（不影响收流）: {e}")
 
-        if disconnected.is_set() or not client.is_connected:
+        return True
+
+    async def _session(self, addr, disconnected, cached, online, started):
+        # 超时只覆盖上线后的初始化，包含订阅和点按能力确认，不限制空闲和录音时长。
+        if not await asyncio.wait_for(self._subscribe(addr, disconnected, cached, online),
+                                      self.SETUP_TIMEOUT):
+            return
+        client, toggle = self._client, self._toggle
+        if disconnected.is_set() or not client.is_connected or not online():
             self.note = i18n.L("已断开", "Disconnected")
             return
-        if self.stop_flag.is_set():
+        if self.stop_flag.is_set() or self.addr != addr:
             return
-        self.misses = 0
-        self._session_ok = True
         self.connected = True
+        self._log(f"语音：Windows 连接确认至 ATVV 就绪耗时 {(time.monotonic() - started) * 1000:.0f} ms")
         if not toggle:
             self.note = i18n.L("已连接", "Connected")
         self._emit("status", {"connected": True, "note": self.note})
@@ -1226,3 +1273,4 @@ class VoiceRole(threading.Thread):
 
     def stop(self):
         self.stop_flag.set()
+        self._wake_monitor()

@@ -276,16 +276,20 @@ class DoubaoRoleTest(unittest.IsolatedAsyncioTestCase):
                 patch("keys.key_is_down", return_value=False), \
                 patch("keys.key_down", side_effect=lambda *a, **kw: events.append("down") or True), \
                 patch("keys.key_up", side_effect=lambda *a, **kw: events.append("up") or True):
-            role = VoiceRole(Mock(), voice_spec=SPEC)
+            role = VoiceRole(Mock(), addr="00:11:22:33:44:55", voice_spec=SPEC)
             role._audio_supervisor = AsyncMock()
             role._alt_watch = AsyncMock()
 
-            async def disconnect():
+            async def disconnect(*args):
                 role._on_status(bytes((4, 3, 2, 7)))
                 role.stop()
 
             role._session = disconnect
-            await role._main()
+            from winrt.windows.devices.bluetooth import BluetoothConnectionStatus
+            device = Mock(connection_status=BluetoothConnectionStatus.CONNECTED)
+            with patch("winrt.windows.devices.bluetooth.BluetoothLEDevice", SimpleNamespace(
+                    from_bluetooth_address_async=AsyncMock(return_value=device))):
+                await role._main()
             self.assertEqual(events, ["down", "up", "detach"])
             self.assertFalse(role.voice.down)
 

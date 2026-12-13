@@ -495,9 +495,6 @@ class KeyTap(threading.Thread):
     def __init__(self, on_event, vidpid=("18D1", "9450")):
         super().__init__(daemon=True, name="KeyTap")
         self.on_event = on_event
-        # 收到遥控器报文时的回调。语音角色用它来"立刻重连" —— 遥控器只在按键后
-        # 醒一小会，这时候去连成功率最高；等退避睡满再连就错过了窗口。
-        self.on_activity = None
         self.vidpid = vidpid
         self.player = Player()
         self.mapping = {}
@@ -800,11 +797,6 @@ class KeyTap(threading.Thread):
     def _on_report(self, raw):
         """raw 形如 '02 42 00'。"""
         self.last_seen = time.time()
-        if self.on_activity:
-            try:
-                self.on_activity()
-            except Exception:
-                pass
         parts = raw.split()
         if len(parts) != 3:
             return                      # 遥控器固定 3 字节；9 字节是别的键鼠

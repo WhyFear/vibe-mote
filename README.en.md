@@ -361,7 +361,7 @@ The "Logs" page is a live stream; when reporting a bug, just paste that section.
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| Logs are flooded with `connection timeout` | The remote is asleep | **Press any button on the remote**; it reconnects within 3 seconds |
+| Waiting for Windows to connect the remote | The remote is asleep or Windows has not connected yet | Press a direction button to wake it. Voice setup starts when Windows reports a connection. The app does not scan or poll for a connection while the remote sleeps |
 | Logs are flooded with `missing ATVV characteristic` | Another client is holding the Bluetooth channel | Close the other client, then click "Restart" |
 | **Every microphone level reads 0 / no audio gets in** (both the laptop mic array and the remote) | **The system default recording device was set to `CABLE Output`** and nothing feeds CABLE Input, so every program that uses the default microphone receives pure silence | Set the default input back to the **real microphone** under Settings → System → Sound → Input (the virtual cable should only appear in the **IME tool own** microphone setting). Click Settings → Diagnostics → **Microphone self-check**: it prints the default device and the measured peak, which shows immediately whether this is the cause |
 | Pressing the voice button does nothing | Qianwen's "allow injection" is off | Click that button on the "Voice" page |

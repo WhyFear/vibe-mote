@@ -113,9 +113,6 @@ class Roles:
                 self.keytap = keys_mod.KeyTap(self._on_event)
                 self.keytap.set_mapping(self.cfg.get("keys") or {})
                 self.keytap.start()
-            if self.keytap and self.voice:
-                # 遥控器按键活动可以唤醒语音重连。
-                self.keytap.on_activity = self.voice.poke
         BUS.log(i18n.L("客户端已启动", "Client started"))
         BUS.push({"ev": "state", "state": state_snapshot(self.cfg, self)})
         return True, i18n.L("已启动", "Started")
@@ -206,8 +203,8 @@ class Roles:
                 changed = self.voice.set_addr(addr)
         if changed:
             BUS.log(i18n.L(
-                f"遥控器地址已更新为 {addr or '（空）'} —— 立刻按新地址重连（无需重启）",
-                f"Remote address updated to {addr or '(empty)'} — reconnecting now"))
+                f"遥控器地址已更新为 {addr or '（空）'}，无需重启",
+                f"Remote address updated to {addr or '(empty)'}. No restart needed."))
         BUS.log(i18n.L("配置已生效（映射热更新，无需重启）",
                        "Config applied (mappings update live, no restart needed)"))
 
