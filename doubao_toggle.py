@@ -160,7 +160,7 @@ class DoubaoToggle:
     async def _read(self):
         return await asyncio.to_thread(capture_snapshot, self.bridge.pid)
 
-    async def begin(self, send_shortcut, can_start):
+    async def begin(self, send_shortcut, can_start, trace=None):
         if self.identity is not None or not self.ready:
             self.error = i18n.L("请先结束上一段豆包听写", "Finish the previous Doubao dictation first")
             return False
@@ -182,6 +182,8 @@ class DoubaoToggle:
                 delivered = True
             else:
                 delivered = send_shortcut()
+            if delivered and trace:
+                trace("已发送豆包启动快捷键")
             loop = asyncio.get_running_loop()
             deadline = loop.time() + self.START_TIMEOUT
             while loop.time() < deadline:
@@ -190,6 +192,8 @@ class DoubaoToggle:
                 active = await self._read()
                 if len(active) == 1 and (self.keyboard or self.bridge.key_events > key_events):
                     self.identity = next(iter(active))
+                    if trace:
+                        trace("已确认豆包录音")
                     self._next_poll = 0
                     self.error = ""
                     return delivered and can_start()

@@ -399,6 +399,12 @@ class DoubaoToggleIntegrationTest(unittest.IsolatedAsyncioTestCase):
     async def test_new_doubao_uses_the_keyboard_once_per_remote_press(self):
         keyboard = self.use_virtual_keyboard()
         await self.listening()
+        stages = [c.args[1] for c in self.role.on_event.call_args_list
+                  if c.args[0] == "log" and " ms · " in c.args[1]]
+        self.assertEqual([line.split(" · ")[1].split("，")[0] for line in stages],
+                         ["开始接通遥控器音频", "语音键松开", "发起 MIC_OPEN",
+                          "ATVV MIC_OPEN 写入完成", "收到续流首帧",
+                          "已发送豆包启动快捷键", "已确认豆包录音"])
         def submit(action):
             self.assertEqual(action, "finish")
             self.control._read.return_value = set()
@@ -411,6 +417,24 @@ class DoubaoToggleIntegrationTest(unittest.IsolatedAsyncioTestCase):
         self.role.sink.feed_adpcm.assert_called_once()
         self.assertEqual(self.pulse, [])
         self.stop.assert_not_called()
+
+    async def test_slow_capture_check_uses_current_audio_deadline(self):
+        await self.listening()
+        now = self.session.now()
+        self.session.now = lambda: now
+        self.session.audio_due = now + 1
+
+        async def slow_check():
+            nonlocal now
+            now += 2
+            return True
+
+        self.control.observe = slow_check
+        await self.session.poll()
+        self.assertTrue(self.session.reconnect)
+        self.session.status(bytes((0, 0)))
+        await self.session.poll()
+        self.stop.assert_called_once()
 
     async def test_new_doubao_does_not_toggle_a_replacement_capture(self):
         keyboard = self.use_virtual_keyboard()

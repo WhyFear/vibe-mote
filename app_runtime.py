@@ -68,8 +68,12 @@ class Roles:
                 label = REMOTE_LABELS.get(kid, str(kid))
                 if kid == "voice":
                     spec = self.cfg.get("voice") or {}
-                    how = "按一下" if spec.get("mode") in ("tap", "toggle") else "按住"
-                    BUS.log(f"[按键] 语音 → {how} {spec.get('key')}")
+                    if spec.get("mode") == "toggle":
+                        target = "+".join([*(spec.get("mods") or []), str(spec.get("key"))])
+                        BUS.log(f"[按键] 语音点按 · 目标 {target} · 控制台连接数 {BUS.subscriber_count()}")
+                    else:
+                        how = "按一下" if spec.get("mode") == "tap" else "按住"
+                        BUS.log(f"[按键] 语音 → {how} {spec.get('key')}")
                 else:
                     m = (self.cfg.get("keys") or {}).get(kid)
                     BUS.log(f"[按键] {label} → "

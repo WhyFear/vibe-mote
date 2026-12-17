@@ -224,6 +224,51 @@ class VoiceReconnectTest(unittest.IsolatedAsyncioTestCase):
         return next(call.args[1] for call in reversed(self.notify.await_args_list)
                     if call.args[0].uuid == uuid)
 
+    async def test_silent_stream_reconnects_and_transfers_only_the_new_tap(self):
+        self.role.set_voice_spec({"mode": "toggle", "key": "RALT"})
+        self.service.characteristics.append(SimpleNamespace(
+            uuid="ab5e0002", properties=["write-without-response"]))
+        self.role.sink = SimpleNamespace(
+            alive=True, reset=Mock(), decoder=Mock(), feed_adpcm=Mock(), tail_delay=lambda: 0)
+        tap = self.start_patch(patch("voice.VoiceKey.tap", return_value=True))
+        opens = []
+
+        async def write(_, data, **kwargs):
+            status = self.toggle_notify("ab5e0004")
+            if data == ToggleSession.CAPS:
+                status(None, bytes.fromhex("0b0100020300f70100"))
+            elif data == b"\x0c\x00":
+                opens.append(self.discover.await_count)
+                status(None, b"\x04\x00\x02\x00")
+                if len(opens) == 1:
+                    self.role._toggle.audio_due = 0
+                else:
+                    self.toggle_notify("ab5e0003")(None, bytearray(128))
+            elif data[0] == 0x0D:
+                status(None, b"\x00\x00")
+                if self.discover.await_count == 1:
+                    status(None, b"\x04\x03\x02\x0d")
+                    status(None, b"\x00\x02")
+                    self.toggle_notify("ab5e0003")(None, bytearray(128))
+                    tap.assert_not_called()
+
+        self.start_patch(patch.object(BleakClient, "write_gatt_char", side_effect=write))
+        self.launch()
+        await self.until(lambda: self.role.connected)
+        old_status = self.toggle_notify("ab5e0004")
+        old_status(None, b"\x04\x03\x02\x0b")
+        old_status(None, b"\x00\x02")
+        await self.until(lambda: tap.call_count == 1)
+        self.assertEqual(opens, [1, 2])
+        self.assertEqual(self.role.sessions, 2)
+        self.role.sink.feed_adpcm.assert_called_once()
+        old_status(None, b"\x04\x03\x02\x0e")
+        self.assertTrue(self.role._active)
+        self.toggle_notify("ab5e0004")(None, b"\x04\x03\x02\x0e")
+        await self.until(lambda: not self.role._active)
+        self.assertEqual(tap.call_count, 2)
+        self.assertEqual(self.discover.await_count, 2)
+
     async def test_toggle_captures_a_tap_while_audio_notifications_are_enabled(self):
         self.role.set_voice_spec({"mode": "toggle", "key": "RALT"})
         self.service.characteristics.append(SimpleNamespace(

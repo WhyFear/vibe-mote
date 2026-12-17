@@ -21,6 +21,9 @@ def start(stream, *, physical=True):
 
 class VoiceToggleTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
+        self.reset_session()
+
+    def reset_session(self):
         self.role = VoiceRole(Mock(), voice_spec={"mode": "toggle", "key": "RALT"})
         self.role.voice.tap = Mock(return_value=True)
         self.role.sink = SimpleNamespace(
@@ -264,6 +267,7 @@ class VoiceToggleTest(unittest.IsolatedAsyncioTestCase):
         self.toggle.status(start(0, physical=False))
         self.clock += 2.1
         await self.toggle.poll()
+        self.assertTrue(self.toggle.reconnect)
         self.toggle.status(b"\x00\x00")
         await self.toggle.poll()
         self.toggle.status(start(0, physical=False))
@@ -273,6 +277,69 @@ class VoiceToggleTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.commands, [b"\x0c\x00", b"\x0d\x00", b"\x0d\x00"])
         self.role.voice.tap.assert_not_called()
         self.role.sink.feed_adpcm.assert_not_called()
+
+    async def test_failed_mic_open_reconnects_without_waiting_for_more_buttons(self):
+        self.client.write_gatt_char.side_effect = TimeoutError()
+        await self.reopen()
+        self.assertTrue(self.toggle.reconnect)
+        self.assertEqual(self.toggle.phase, "closing")
+        self.role.voice.tap.assert_not_called()
+
+    async def test_expired_open_before_next_poll_keeps_the_new_press(self):
+        self.toggle.status(CAPS)
+        self.press(11)
+        self.toggle.status(RELEASE)
+        self.clock += 3
+        self.press(12)
+        self.assertTrue(self.toggle.reconnect)
+        self.assertEqual(self.role.sessions, 1)
+        self.assertEqual(self.commands, [])
+        self.role.voice.tap.assert_not_called()
+
+    async def test_close_timeout_hands_off_only_a_fresh_uncancelled_press(self):
+        for case in ("recover", "cancel", "cancel_before_caps", "expired", "late_caps",
+                     "changed", "config", "protocol", "stop"):
+            with self.subTest(case=case):
+                self.reset_session()
+                await self.reopen()
+                self.press(12)
+                self.client.write_gatt_char.side_effect = TimeoutError()
+                self.clock += 1.1
+                await self.toggle.poll()
+                self.assertTrue(self.toggle.reconnect)
+                self.assertEqual(self.toggle.phase, "idle")
+                self.press(13)
+                self.press(13)
+                self.toggle.status(RELEASE)
+                self.assertFalse(self.role._active)
+                if case == "cancel":
+                    self.press(14)
+                elif case == "expired":
+                    self.clock += 2.1
+                elif case == "changed":
+                    self.role.set_addr("11:22:33:44:55:66")
+                elif case == "config":
+                    self.role.set_voice_spec({"mode": "hold", "key": "RCTRL"})
+                elif case == "stop":
+                    self.role.stop()
+                self.client.write_gatt_char.side_effect = None
+                self.client.write_gatt_char.reset_mock()
+                new = ToggleSession(self.role, self.client, self.control)
+                new.now = lambda: self.clock
+                new.restore_press()
+                if case == "cancel_before_caps":
+                    new.status(start(14))
+                    new.status(RELEASE)
+                elif case == "late_caps":
+                    self.clock += 2.1
+                new.status(REQUEST_CAPS if case == "protocol" else CAPS)
+                await new.poll()
+                self.assertEqual(self.commands, [b"\x0c\x00"] if case == "recover" else [])
+                self.role.voice.tap.assert_not_called()
+                if case == "recover":
+                    new.status(start(0, physical=False))
+                    new.audio(b"\x01")
+                    self.role.voice.tap.assert_called_once()
 
     async def test_disconnect_uses_original_shortcut_and_finishes_once(self):
         await self.reopen()
@@ -379,6 +446,15 @@ class VoiceToggleTest(unittest.IsolatedAsyncioTestCase):
 
 
 class VoiceToggleConfigTest(unittest.TestCase):
+    def test_mapping_log_distinguishes_console_subscribers_from_shortcut_delivery(self):
+        import app_runtime as runtime
+        roles = runtime.Roles({"voice": {"mode": "toggle", "key": "RALT"}})
+        with patch.object(runtime.BUS, "log") as log, \
+                patch.object(runtime.BUS, "subscriber_count", side_effect=[0, 1]):
+            for count in (0, 1):
+                roles._on_event("key", {"id": "voice", "down": True})
+                self.assertIn(f"目标 RALT · 控制台连接数 {count}", log.call_args.args[0])
+
     def test_status_event_reuses_environment_but_refreshes_live_state(self):
         import app_runtime as runtime
         roles = runtime.Roles({"voice": {"mode": "toggle"}})

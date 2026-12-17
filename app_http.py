@@ -276,7 +276,8 @@ class Handler(BaseHTTPRequestHandler):
                 #   用户自己的界面会连不上实时流（表现为"页面不动了"）。
                 #   所以每 0.5 秒 select 一下：对端关闭/发来数据都能立刻看出来。
                 try:
-                    ready, _, _ = select.select([self.connection], [], [], 0.5)
+                    # 已有事件时只检查断开，避免每条语音日志都额外排队半秒。
+                    ready, _, _ = select.select([self.connection], [], [], 0.5 if q.empty() else 0)
                 except Exception:
                     break
                 if ready:

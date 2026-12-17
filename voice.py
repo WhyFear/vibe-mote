@@ -298,6 +298,7 @@ class ToggleSession:
         self.pending_press = None
         self.pending_press_due = 0.0
         self.pending_release = False
+        self.restoring = False
         self.wake_deadline = 0.0
         self.wake_release = False
         self.last_signal = None
@@ -305,6 +306,7 @@ class ToggleSession:
         self.stream_id = None
         self.last_press_id = None
         self.sync = None
+        self.pressed_at = None
         self.started_at = None
         self.shortcut_sent = False
         self.start_task = None
@@ -322,8 +324,30 @@ class ToggleSession:
         self.role._emit("status", {"connected": self.role.connected, "note": message})
 
     def can_start(self):
-        return (not self.exiting and not self.role.stop_flag.is_set()
+        return (not self.exiting and not self.reconnect and not self.role.stop_flag.is_set()
                 and self.role.voice_spec == self.key.spec and self.role.addr == self.addr)
+
+    def trace_start(self, stage):
+        if self.pressed_at is not None:
+            elapsed = (self.now() - self.pressed_at) * 1000
+            self.role._log(f"语音：点按 +{elapsed:.0f} ms · {stage}")
+
+    def restore_press(self):
+        # 旧连接的流 ID 不能用于新连接。复用协商中的点按状态，让第二按仍能取消。
+        saved, self.role._reconnect_press = self.role._reconnect_press, None
+        if not saved:
+            return
+        addr, key, stream_id, pressed_at = saved
+        deadline = pressed_at + self.AUDIO_TIMEOUT
+        if (self.can_start() and self.can_write and addr == self.addr and key is self.key
+                and self.now() < deadline):
+            self.last_press_id = stream_id
+            self.restoring = True
+            self.pending_press = (0x02, None, pressed_at)
+            self.pending_press_due = deadline
+            self.wake_deadline = 0.0
+        else:
+            self.role._log("语音：重连期间的点按已失效")
 
     async def write(self, command):
         await asyncio.wait_for(
@@ -377,7 +401,10 @@ class ToggleSession:
                             and self.now() < self.wake_deadline and self.can_start()):
                         self.role._log("语音：休眠重连时只收到首次语音键松开，补一次点按")
                         self.start_press(0x02, None)
-                    elif pending_press and self.now() < self.pending_press_due:
+                    elif (pending_press and self.now() < self.pending_press_due
+                          and not (self.on_request and self.restoring)):
+                        if self.restoring:
+                            self.role._log("语音：已重连，恢复新收到的点按")
                         self.start_press(*pending_press)
                         if self.pending_release and self.phase == "holding":
                             self.reopen_stream(self.now() + self.AUDIO_TIMEOUT)
@@ -406,14 +433,30 @@ class ToggleSession:
                 self.finish(i18n.L("遥控器切换了音频编码", "Remote switched audio codecs"))
         elif op == 0x0C and self.phase == "opening" and not self.open_pending:
             self.role._log(f"语音：点按 ATVV MIC_OPEN_ERROR {data.hex()}")
-            self.finish(i18n.L("遥控器拒绝续流", "Remote refused to reopen the microphone"))
+            self.reconnect = True
+            self.finish(i18n.L("遥控器拒绝续流，重连", "Remote refused to reopen the microphone, reconnecting"))
 
     def button_press(self, codec, stream_id):
         """HTT supplies a physical stream. START_SEARCH requests a software stream."""
+        now = self.now()
         if stream_id is not None:
             if stream_id == self.last_press_id:
                 return
             self.last_press_id = stream_id
+            # 通知可能先于下一轮 poll 到达。已过期的开麦不再占用这次按键。
+            if self.phase == "opening" and not self.shortcut_sent and now >= self.audio_due:
+                self.audio_timeout()
+            if self.reconnect:
+                if (codec == 0x02 and self.client.is_connected and not self.role.stop_flag.is_set()
+                        and self.role.addr == self.addr and self.role.voice_spec == self.key.spec):
+                    saved = self.role._reconnect_press
+                    if saved and now < saved[3] + self.AUDIO_TIMEOUT:
+                        self.role._reconnect_press = None
+                        self.role._log("语音：再次点按，取消重连期间的开麦请求")
+                    else:
+                        self.role._reconnect_press = (self.addr, self.key, stream_id, now)
+                        self.role._log("语音：重连期间收到新点按，等待语音就绪")
+                return
             if self.phase == "closing":
                 self.stream_id = stream_id
                 self.close_pending.add(stream_id)
@@ -424,14 +467,15 @@ class ToggleSession:
                 self.stream_id = stream_id
             self.finish(i18n.L("点按结束", "Finished by remote button"))
         elif self.capable:
-            self.start_press(codec, stream_id)
+            self.start_press(codec, stream_id, now)
         elif self.capable is None:
             # Two distinct presses during negotiation cancel one another.
-            now = self.now()
+            self.restoring = False
             if self.pending_press and now < self.pending_press_due:
                 self.pending_press = None
+                self.role._log("语音：再次点按，取消协商期间的开麦请求")
             else:
-                self.pending_press = (codec, stream_id)
+                self.pending_press = (codec, stream_id, now)
                 self.pending_press_due = now + self.AUDIO_TIMEOUT
                 if self.caps_due is not None:
                     self.pending_press_due = min(self.pending_press_due, self.caps_due)
@@ -458,7 +502,7 @@ class ToggleSession:
                 self.close_pending.add(stream_id)
         self.wake.set()
 
-    def start_press(self, codec, stream_id):
+    def start_press(self, codec, stream_id, pressed_at=None):
         if not self.can_start():
             return
         self.stream_id = stream_id
@@ -468,6 +512,7 @@ class ToggleSession:
         elif self.key.ready:
             self.phase = "holding"
             self.started_at = self.now()
+            self.pressed_at = self.started_at if pressed_at is None else pressed_at
             self.audio_due = self.started_at + self.AUDIO_TIMEOUT
             if stream_id is None:
                 self.reopen_stream(self.audio_due)
@@ -478,6 +523,7 @@ class ToggleSession:
             if self.role.relay_obj:
                 self.role.relay_obj.active_holder = False
             self.role._emit("key", {"id": "voice", "down": True})
+            self.trace_start("开始接通遥控器音频")
             self.note(i18n.L("正在接通遥控器音频…", "Opening remote audio…"))
         else:
             self.finish(self.key.error or i18n.L("语音快捷键无效", "Invalid voice shortcut"))
@@ -505,6 +551,7 @@ class ToggleSession:
             else:
                 self.pending_press = None
         elif self.phase == "holding" and reason == 0x02:
+            self.trace_start("语音键松开")
             self.reopen_stream(self.now() + self.AUDIO_TIMEOUT)
         elif self.phase == "refreshing" and reason == 0x00:
             self.reopen_stream(self.refresh_due)
@@ -551,16 +598,19 @@ class ToggleSession:
             if not self.shortcut_sent:
                 if not self.can_start():
                     return
+                self.trace_start("收到续流首帧")
                 if self.key.toggle:
                     self.start_checked = False
                     self.start_task = asyncio.create_task(self.key.toggle.begin(
                         self.key.pulse_doubao,
-                        lambda: self.can_start() and self.phase != "closing"))
+                        lambda: self.can_start() and self.phase != "closing",
+                        self.trace_start))
                     self.note(i18n.L("正在启动豆包听写…", "Starting Doubao dictation…"))
                 else:
                     if not self.key.tap():
                         self.finish(i18n.L("语音快捷键发送失败", "Could not send the voice shortcut"))
                         return
+                    self.trace_start(f"已发送 {self.key.label}")
                     self.note(i18n.L("点按收音中 · 再按一次结束", "Listening · press again to finish"))
                 self.shortcut_sent = True
             self.phase = "streaming"
@@ -569,6 +619,10 @@ class ToggleSession:
             self.role._log(f"语音：点按续流已收到音频 stream={self.stream_id} "
                            f"rx={self.received_frames}")
             self.wake.set()
+
+    def audio_timeout(self):
+        self.reconnect = True
+        self.finish(i18n.L("遥控器音频超时，重连", "Remote audio timed out, reconnecting"))
 
     def finish(self, note):
         if self.phase == "closing":
@@ -612,6 +666,7 @@ class ToggleSession:
                     self.finish_note += " · " + (self.key.error or i18n.L("结束快捷键发送失败", "Stop shortcut failed"))
                 self.shortcut_sent = False
             self.started_at = None
+            self.pressed_at = None
             self.role._active = False
             self.role._emit("key", {"id": "voice", "down": False})
         self.phase = "idle"
@@ -621,7 +676,6 @@ class ToggleSession:
                        f"本段 {self.role._session_frames} 帧 rx={self.received_frames}")
 
     async def poll(self):
-        now = self.now()
         if self.start_task and self.start_task.done() and not self.start_checked:
             self.start_checked = True
             if self.start_task.cancelled() or not self.start_task.result():
@@ -631,6 +685,7 @@ class ToggleSession:
         if (self.key.toggle and self.start_checked and self.shortcut_sent and self.phase != "closing"
                 and not await self.key.toggle.observe()):
             self.finish(self.key.error or i18n.L("豆包录音已结束", "Doubao capture ended"))
+        now = self.now()
         if self.caps_due is not None and now >= self.caps_due:
             self.capable = False
             self.caps_due = self.pending_press = None
@@ -640,7 +695,7 @@ class ToggleSession:
             if now >= self.started_at + self.MAX_DURATION:
                 self.finish(i18n.L("已到 5 分钟录音上限", "Reached the 5-minute recording limit"))
             elif now >= self.audio_due or (self.phase == "refreshing" and now >= self.refresh_due):
-                self.finish(i18n.L("遥控器音频超时", "Remote audio timed out"))
+                self.audio_timeout()
         if self.close_pending:
             stream_id = self.close_pending.pop()
             if self.client.is_connected:
@@ -678,13 +733,19 @@ class ToggleSession:
                 await self.write_in_session(bytes((0x0E, self.stream_id)))
 
     async def write_in_session(self, command):
+        opening = command[0] == 0x0C
+        if opening:
+            self.trace_start("发起 MIC_OPEN")
+        started = self.now()
         try:
             await self.write(command)
-            if command[0] == 0x0C:
-                self.role._log("语音：点按 ATVV MIC_OPEN")
+            if opening:
+                self.trace_start(f"ATVV MIC_OPEN 写入完成，耗时 {(self.now() - started) * 1000:.0f} ms")
         except Exception as e:
-            self.role._log(f"语音：点按 ATVV 写入失败 {command.hex()} {e!r}")
-            self.finish(i18n.L("遥控器语音控制失败", "Remote voice command failed"))
+            self.reconnect = True
+            self.role._log(f"语音：点按 ATVV 写入失败 {command.hex()} {e!r} "
+                           f"耗时 {(self.now() - started) * 1000:.0f} ms")
+            self.finish(i18n.L("遥控器语音控制失败，重连", "Remote voice command failed, reconnecting"))
 
     async def wait(self):
         try:
@@ -744,6 +805,7 @@ class VoiceRole(threading.Thread):
         self._watch = None
         self._client = None
         self._toggle = None
+        self._reconnect_press = None
         self._idle_before_drop = False
         self._wake_deadline = 0.0
 
@@ -764,6 +826,7 @@ class VoiceRole(threading.Thread):
         if new == (self.addr or "").strip():
             return False
         self.addr = new
+        self._reconnect_press = None
         self._wake_monitor()
         return True
 
@@ -779,6 +842,7 @@ class VoiceRole(threading.Thread):
     def set_voice_spec(self, spec):
         if spec and spec != self.voice_spec:
             self.voice_spec = dict(spec)
+            self._reconnect_press = None
             self._wake_monitor()
 
     async def _apply_voice_spec(self):
@@ -797,7 +861,11 @@ class VoiceRole(threading.Thread):
         if key._pulse_keys or (key.down and (not self._active or not key.ready)):
             key.release()
         if not key.down and not key._pulse_keys:
+            started = time.monotonic()
             await asyncio.to_thread(key.prepare)
+            elapsed = time.monotonic() - started
+            if elapsed >= 0.25:
+                self._log(f"语音：准备豆包快捷键耗时 {elapsed * 1000:.0f} ms")
         if key.error != previous:
             self._log(key.error or i18n.L("豆包适配就绪", "Doubao adapter ready"))
             self._emit("status", {"connected": self.connected, "note": key.error or self.note})
@@ -1023,9 +1091,11 @@ class VoiceRole(threading.Thread):
                     failures = 0
                 if dropped.is_set():
                     dropped.clear()
+                    self._reconnect_press = None
                     failures = 0
                 await self._apply_voice_spec()
                 if not online():
+                    self._reconnect_press = None
                     failures = 0
                     if waiting_since is None:
                         waiting_since = loop.time()
@@ -1070,6 +1140,7 @@ class VoiceRole(threading.Thread):
                 if 0 < failures <= len(self.ONLINE_RETRIES):
                     retry_at = time.monotonic() + self.ONLINE_RETRIES[failures - 1]
         finally:
+            self._reconnect_press = None
             try:
                 if token is not None:
                     device.remove_connection_status_changed(token)
@@ -1202,6 +1273,8 @@ class VoiceRole(threading.Thread):
         toggle = self._toggle = ToggleSession(self, client, ctl) if self.voice.mode == "toggle" else None
         if toggle and cached:
             toggle.wake_deadline = self._wake_deadline
+        if toggle:
+            toggle.restore_press()
 
         def on_status(_c, data: bytearray):
             if data and self._client is client and not disconnected.is_set():
