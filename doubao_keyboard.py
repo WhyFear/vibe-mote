@@ -74,7 +74,7 @@ class DoubaoKeyboard:
             dotnet = dotnet / "dotnet" / "dotnet.exe"
             if not dotnet.is_file():
                 raise RuntimeError(i18n.L("新版豆包需要系统 .NET 10 x64", "New Doubao requires system .NET 10 x64"))
-            self.refresh_ime()
+            self.pid = self.find_ime_pid()
             env = {name: value for name, value in os.environ.items() if not name.upper().startswith(
                 ("DOTNET_", "CORECLR_", "COMPLUS_", "COR_", "HIDMAESTRO_"))}
             self.session = subprocess.Popen(
@@ -97,15 +97,15 @@ class DoubaoKeyboard:
             self._retry_at = time.monotonic() + 5
             return False
 
-    def refresh_ime(self):
-        self.pid, _ = find_service(_doubao_service)
+    @staticmethod
+    def find_ime_pid():
+        return find_service(_doubao_service)[0]
 
     def pulse(self, action):
         if not self.ready or action not in ("start", "finish"):
             raise RuntimeError(i18n.L("豆包键盘助手未就绪", "Doubao keyboard helper is not ready"))
         try:
-            pid, _ = find_service(_doubao_service)
-            if pid != self.pid:
+            if self.find_ime_pid() != self.pid:
                 raise RuntimeError(i18n.L("豆包进程已变化，快捷键未发送", "Doubao restarted; shortcut not sent"))
             self.session.stdin.write(action + "\n")
             self.session.stdin.flush()

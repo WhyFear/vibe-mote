@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
@@ -168,6 +169,22 @@ class ToggleLifecycleTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await self.control.finish())
         self.assertTrue(await self.control.finish())
         self.stop.assert_called_once_with(self.bridge.path, CAPTURE)
+
+    async def test_prestarted_capture_helper_timeout_reaps_child(self):
+        popen = subprocess.Popen
+        children = []
+
+        def blocked(command, **kwargs):
+            child = popen([command[0], "-c", "import time; time.sleep(60)"], **kwargs)
+            children.append(child)
+            return child
+
+        self.bridge.find_ime_pid = lambda: 41
+        with patch.object(dt, "STOP_TIMEOUT", 0.1), patch.object(dt.subprocess, "Popen", side_effect=blocked):
+            check = dt._KeyboardStartCheck(self.bridge)
+            with self.assertRaises(subprocess.TimeoutExpired):
+                await check.read()
+        self.assertIsNotNone(children[0].returncode)
 
     async def test_existing_or_unknown_capture_refuses_start(self):
         for active in ({CAPTURE}, OSError("unknown capture state")):
@@ -382,7 +399,7 @@ class DoubaoToggleIntegrationTest(unittest.IsolatedAsyncioTestCase):
         from voice import VoiceKey
 
         keyboard = SimpleNamespace(ready=True, session=object(), pid=41, error="", pulse=Mock(),
-                                   refresh_ime=Mock(), prepare=Mock(return_value=True))
+                                   find_ime_pid=Mock(return_value=41), prepare=Mock(return_value=True))
         spec = {"mode": "toggle", "key": "RALT", "mods": [], "provider": "doubao-keyboard"}
         with patch("doubao_keyboard.DoubaoKeyboard", return_value=keyboard), \
                 patch("doubao.DoubaoBridge", side_effect=AssertionError("legacy hook")), \
@@ -393,8 +410,99 @@ class DoubaoToggleIntegrationTest(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(self.role.voice.prepare())
         self.session.key = self.role.voice
         self.control = self.role.voice.toggle
-        self.control._read = AsyncMock(side_effect=[set(), {CAPTURE}])
+        self.control._read = AsyncMock(return_value={CAPTURE})
+        self.helper = self.enter_helper_mock()
         return keyboard
+
+    def enter_helper_mock(self):
+        patcher = patch.object(dt.subprocess, "Popen")
+        self.addCleanup(patcher.stop)
+        helper = patcher.start().return_value.__enter__.return_value
+        helper.returncode = 0
+        helper.poll.return_value = 0
+        helper.communicate.return_value = (b'{"captures":[]}', b'')
+        return helper
+
+    async def open_mapped_mic(self):
+        self.session.status(bytes.fromhex("0b0100020300f70100"))
+        self.session.button_press(2, None, mapping_epoch=self.role._mapping_epoch)
+        await self.session.poll()
+        self.session.status(b"\x04\x00\x02\x00")
+
+    async def test_mapped_open_prepares_early_but_reads_fresh_capture_on_first_audio(self):
+        keyboard = self.use_virtual_keyboard()
+        looked_up = threading.Event()
+        keyboard.find_ime_pid.side_effect = lambda: looked_up.set() or 41
+        await self.open_mapped_mic()
+        self.assertTrue(await asyncio.to_thread(looked_up.wait, 1))
+        self.helper.communicate.assert_not_called()
+        keyboard.pulse.assert_not_called()
+        self.helper.communicate.return_value = (json.dumps({"captures": [CAPTURE]}).encode(), b"")
+        self.session.audio(b"\x01")
+        self.assertFalse(await self.session.start_task)
+        self.helper.communicate.assert_called_once_with(b'{"pid": 41}', timeout=dt.STOP_TIMEOUT)
+        keyboard.pulse.assert_not_called()
+        self.assertFalse(self.control.manual_finish)
+
+    async def test_cancel_before_audio_discards_slow_lookup_and_reaps_helper(self):
+        keyboard = self.use_virtual_keyboard()
+        entered, release, killed = threading.Event(), threading.Event(), threading.Event()
+
+        def lookup():
+            entered.set()
+            release.wait(2)
+            return 99
+
+        keyboard.find_ime_pid.side_effect = lookup
+        self.helper.poll.return_value = None
+        self.helper.kill.side_effect = killed.set
+        await self.open_mapped_mic()
+        self.assertTrue(await asyncio.to_thread(entered.wait, 1))
+        self.session.button_press(2, None)
+        await self.session.poll()
+        self.assertIsNone(self.session.start_check)
+        release.set()
+        self.assertTrue(await asyncio.to_thread(killed.wait, 1))
+        keyboard.pulse.assert_not_called()
+        self.assertEqual(keyboard.pid, 41)
+
+    async def test_no_audio_timeout_does_not_dispatch_or_reuse_preparation(self):
+        keyboard = self.use_virtual_keyboard()
+        await self.open_mapped_mic()
+        self.session.audio_due = 0
+        await self.session.poll()
+        self.assertTrue(self.session.reconnect)
+        self.assertIsNone(self.session.start_check)
+        keyboard.pulse.assert_not_called()
+
+    async def test_failed_lookup_does_not_send_a_shortcut(self):
+        keyboard = self.use_virtual_keyboard()
+        keyboard.find_ime_pid.side_effect = OSError("lookup failed")
+        await self.start()
+        self.assertFalse(await self.session.start_task)
+        self.assertIn("lookup failed", self.control.error)
+        keyboard.pulse.assert_not_called()
+
+    async def test_helper_replacement_during_preparation_blocks_dispatch(self):
+        keyboard = self.use_virtual_keyboard()
+        await self.open_mapped_mic()
+        keyboard.session = object()
+        self.session.audio(b"\x01")
+        self.assertFalse(await self.session.start_task)
+        keyboard.pulse.assert_not_called()
+
+    async def test_keyboard_rechecks_process_immediately_before_start(self):
+        from doubao_keyboard import DoubaoKeyboard
+
+        keyboard = DoubaoKeyboard(space=False)
+        keyboard.session = Mock()
+        keyboard.session.poll.return_value = None
+        keyboard._ready = True
+        keyboard.pid = 41
+        with patch.object(keyboard, "find_ime_pid", return_value=42), patch.object(keyboard, "close"):
+            with self.assertRaises(RuntimeError):
+                keyboard.pulse("start")
+        keyboard.session.stdin.write.assert_not_called()
 
     async def test_new_doubao_uses_the_keyboard_once_per_remote_press(self):
         keyboard = self.use_virtual_keyboard()

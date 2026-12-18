@@ -310,6 +310,7 @@ class ToggleSession:
         self.pressed_at = None
         self.started_at = None
         self.shortcut_sent = False
+        self.start_check = None
         self.start_task = None
         self.start_checked = False
         self.audio_due = self.extend_due = self.refresh_due = 0.0
@@ -614,10 +615,11 @@ class ToggleSession:
                 self.trace_start("收到续流首帧")
                 if self.key.toggle:
                     self.start_checked = False
+                    check, self.start_check = self.start_check, None
                     self.start_task = asyncio.create_task(self.key.toggle.begin(
                         self.key.pulse_doubao,
                         lambda: self.can_start() and self.phase != "closing",
-                        self.trace_start))
+                        self.trace_start, check))
                     self.note(i18n.L("正在启动豆包听写…", "Starting Doubao dictation…"))
                 else:
                     if not self.key.tap():
@@ -640,6 +642,9 @@ class ToggleSession:
     def finish(self, note):
         if self.phase == "closing":
             return
+        if self.start_check:
+            self.start_check.cancel()
+            self.start_check = None
         if self.stream_id is None and (self.phase == "refreshing"
                                        or (self.phase == "opening" and not self.open_pending)):
             self.stream_id = 0  # An in-flight software start may not have acknowledged yet.
@@ -751,6 +756,8 @@ class ToggleSession:
         opening = command[0] == 0x0C
         if opening:
             self.trace_start("发起 MIC_OPEN")
+            if self.key.toggle and not self.shortcut_sent and self.start_check is None:
+                self.start_check = self.key.toggle.prepare_start()
         started = self.now()
         try:
             await self.write(command)

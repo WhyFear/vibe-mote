@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import threading
 
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -81,22 +82,30 @@ def finish_in_child(service, identity):
     return "sent"
 
 
-def _run_helper(action, request):
+def _helper_command(action):
     executable = Path(sys.executable)
     if executable.name.casefold() == "pythonw.exe":
         executable = executable.with_name("python.exe")
+    return [str(executable), str(Path(__file__).resolve()), action]
+
+
+def _run_helper(action, request):
     # subprocess.run kills and reaps the native caller on timeout; an accepted RPC's result stays unknown.
     result = subprocess.run(
-        [str(executable), str(Path(__file__).resolve()), action],
+        _helper_command(action),
         input=json.dumps(request).encode("utf-8"), capture_output=True, timeout=STOP_TIMEOUT,
         creationflags=0x08000000 if sys.platform == "win32" else 0,
     )
-    if len(result.stdout) > 262144:
+    return _helper_response(result.stdout, result.returncode)
+
+
+def _helper_response(stdout, returncode):
+    if len(stdout) > 262144:
         raise RuntimeError("Invalid Doubao stop helper response")
-    response = json.loads(result.stdout)
+    response = json.loads(stdout)
     if not isinstance(response, dict):
         raise RuntimeError("Invalid Doubao stop helper response")
-    if result.returncode or "error" in response:
+    if returncode or "error" in response:
         raise RuntimeError(response.get("error") or "Doubao stop helper failed")
     return response
 
@@ -109,7 +118,10 @@ def finish_capture(service, identity):
 
 
 def capture_snapshot(pid):
-    response = _run_helper("--capture", {"pid": pid})
+    return _captures(pid, _run_helper("--capture", {"pid": pid}))
+
+
+def _captures(pid, response):
     rows = response.get("captures")
     if not isinstance(rows, list) or len(rows) > 16:
         raise RuntimeError("Doubao capture snapshot is incomplete")
@@ -117,6 +129,41 @@ def capture_snapshot(pid):
     if any(identity[2] != pid for identity in identities):
         raise RuntimeError("Unexpected process in capture snapshot")
     return identities
+
+
+class _KeyboardStartCheck:
+    """Warm up the read-only helper during MIC_OPEN. Only the first frame releases stdin."""
+
+    def __init__(self, bridge):
+        self.session = bridge.session
+        self._gate = threading.Event()
+        self._cancelled = False
+        self._result = asyncio.get_running_loop().run_in_executor(None, self._run, bridge.find_ime_pid)
+
+    def _run(self, find_pid):
+        with subprocess.Popen(_helper_command("--capture"), stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              creationflags=0x08000000 if sys.platform == "win32" else 0) as child:
+            try:
+                pid = find_pid()
+                if not self._gate.wait(STOP_TIMEOUT) or self._cancelled:
+                    raise RuntimeError("Doubao startup check expired")
+                stdout, _ = child.communicate(json.dumps({"pid": pid}).encode(), timeout=STOP_TIMEOUT)
+                return pid, _captures(pid, _helper_response(stdout, child.returncode))
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                    child.communicate()
+
+    async def read(self):
+        self._gate.set()
+        return await self._result
+
+    def cancel(self):
+        self._cancelled = True
+        self._gate.set()
+        if not self._result.cancel() and not self._result.cancelled():
+            self._result.exception()  # A failed lookup can finish before audio is cancelled.
 
 
 class DoubaoToggle:
@@ -160,17 +207,33 @@ class DoubaoToggle:
     async def _read(self):
         return await asyncio.to_thread(capture_snapshot, self.bridge.pid)
 
-    async def begin(self, send_shortcut, can_start, trace=None):
+    def prepare_start(self):
+        if self.keyboard and self.ready and self.identity is None:
+            return _KeyboardStartCheck(self.bridge)
+
+    async def begin(self, send_shortcut, can_start, trace=None, check=None):
         if self.identity is not None or not self.ready:
+            if check:
+                check.cancel()
             self.error = i18n.L("请先结束上一段豆包听写", "Finish the previous Doubao dictation first")
             return False
         sent = False
         self.identity = None
         self._finish_task = None
         try:
-            if self.keyboard:
-                await asyncio.to_thread(self.bridge.refresh_ime)
-            if not self.ready or await self._read():
+            if check:
+                if not can_start() or check.session is not self.bridge.session:
+                    check.cancel()
+                    return False
+                pid, active = await check.read()
+                if not can_start() or not self.ready or check.session is not self.bridge.session:
+                    return False
+                self.bridge.pid = pid
+            else:
+                if self.keyboard:
+                    self.bridge.pid = await asyncio.to_thread(self.bridge.find_ime_pid)
+                active = await self._read()
+            if not self.ready or active:
                 raise RuntimeError(i18n.L("豆包已有录音或适配未就绪，请先结束当前听写",
                                          "Doubao is recording or not ready; finish current dictation first"))
             if not can_start() or not self.ready:
