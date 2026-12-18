@@ -123,6 +123,7 @@ function describe(m) {
   var v = keyLabel(m.value);
   var list;
   switch (m.type) {
+    case 'voice_toggle': return t('map.voiceToggle');
     case 'key': return v;
     case 'combo':
       list = mods.concat(m.value ? [v] : []);
@@ -294,6 +295,7 @@ function bindCapture(btn, input, hintEl, isComboType, mouseSelect) {
     btn.textContent = t('map.capture');
     if (hintEl) hintEl.textContent = '';
   }
+  if (mouseSelect) $('#mapType').addEventListener('change', disarm);
   function takeMouse(value) {
     var next = mouseTypeFor($('#mapType').value);
     $('#mapType').value = next;
@@ -349,6 +351,12 @@ function syncMappingFields() {
   $('#fieldMods').hidden = !(type === 'combo' || type === 'holdcombo');
   $('#fieldMouse').hidden = !(type === 'mouse' || type === 'holdmouse');
   $('#fieldText').hidden = (type !== 'text');
+  var toggle = type === 'voice_toggle';
+  var needsToggle = toggle && (!config || config.voice.mode !== 'toggle');
+  $('#btnSaveMap').disabled = needsToggle;
+  var hint = selectedKey === 'voice' ? 'map.hintVoice' : 'map.hintSave';
+  if (toggle) hint = needsToggle ? 'map.toggleRequired' : 'map.toggleHint';
+  $('#mapPanelHint').textContent = t(hint);
 }
 
 function selectKey(id, scroll) {
@@ -373,7 +381,6 @@ function renderMappingPanel() {
   var head = $('#mappingHead');
   var empty = $('#mappingEmpty');
   var form = $('#mappingForm');
-  var hint = $('#mapPanelHint');
 
   if (!selectedKey) {
     head.textContent = t('map.edit');
@@ -403,11 +410,6 @@ function renderMappingPanel() {
 
   $('#btnSaveMap').textContent = t('map.save');
 
-  if (voiceKey) {
-    hint.textContent = t('map.hintVoice');
-  } else {
-    hint.textContent = t('map.hintSave');
-  }
   syncMappingFields();
 }
 
@@ -741,7 +743,7 @@ function bindMappingUI(doAction, loadState) {
   $('#btnSaveMap').addEventListener('click', function () {
     if (!selectedKey) return;
     var m = currentPanelMapping();
-    if (m.type !== 'text' && m.type !== 'mouse' && !m.value) {
+    if (m.type !== 'text' && m.type !== 'mouse' && m.type !== 'voice_toggle' && !m.value) {
       toast(t('toast.pickKey'), true);
       return;
     }

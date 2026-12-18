@@ -43,7 +43,7 @@ DEFAULT_CONFIG = {
     "audio": {"gain": 4.0, "agc": True, "relay": True},
     "keys": RECOMMENDED,
 }
-TYPES = ("key", "hold", "combo", "holdcombo", "mouse", "holdmouse", "text")
+TYPES = ("key", "hold", "combo", "holdcombo", "mouse", "holdmouse", "text", "voice_toggle")
 
 
 def _merge_defaults(cfg):
@@ -116,6 +116,10 @@ def save_config(cfg):
     voice_alias = None
     for k, m in (cfg.get("keys") or {}).items():
         if k.startswith("_") or not isinstance(m, dict):
+            continue
+        if m.get("type") == "voice_toggle":
+            if k != "voice":
+                keys_map[k] = {"type": "voice_toggle", "value": "", "mods": [], "text": ""}
             continue
         if m.get("type") not in TYPES or not isinstance(m.get("value"), str):
             continue

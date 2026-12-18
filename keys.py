@@ -509,7 +509,7 @@ class KeyTap(threading.Thread):
         self._attached_at = 0.0
         self._av_hinted = False
         self.reports = 0
-        self._held = set()          # 当前按住的 usage（过滤长按连发）
+        self._held = {}             # 松开时沿用按下时的映射，即使期间更新过配置
         self._script = None
         self._session = None
         self._lock = threading.Lock()
@@ -813,12 +813,15 @@ class KeyTap(threading.Thread):
             return
         if usage in self._held:
             return                      # 长按连发：只认第一下
-        self._held.add(usage)
         kid = USAGE_TO_KEY.get(usage)
         if not kid:
             return
-        self._emit("key", {"id": kid, "down": True})
         m = self.mapping.get(kid)
+        self._held[usage] = m
+        if m and m.get("type") == "voice_toggle":
+            self._emit("key", {"id": kid, "down": True, "voice_toggle": True})
+            return
+        self._emit("key", {"id": kid, "down": True})
         if m:
             try:
                 self.player.down(m)
@@ -826,13 +829,12 @@ class KeyTap(threading.Thread):
                 self._log(f"按键映射：执行 {kid} 失败 {type(e).__name__}: {e}")
 
     def _release(self, usage):
-        self._held.discard(usage)
+        m = self._held.pop(usage, None)
         kid = USAGE_TO_KEY.get(usage)
         if not kid:
             return
         self._emit("key", {"id": kid, "down": False})
-        m = self.mapping.get(kid)
-        if m:
+        if m and m.get("type") != "voice_toggle":
             try:
                 self.player.up(m)
             except Exception:

@@ -31,6 +31,8 @@ MOUSE_LABELS = {"wheel_up": "滚轮上", "wheel_down": "滚轮下",
 def describe_mapping(m):
     """给日志用的人类可读写法。"""
     t, v = (m or {}).get("type"), (m or {}).get("value")
+    if t == "voice_toggle":
+        return i18n.L("语音点按开关", "Voice toggle")
     if t == "mouse":
         return MOUSE_LABELS.get(v, str(v))
     if t == "holdmouse":
@@ -61,6 +63,10 @@ class Roles:
         elif kind == "key":
             p = payload or {}
             kid, down = p.get("id"), bool(p.get("down"))
+            if down and p.get("voice_toggle"):
+                voice = self.voice
+                if voice and (self.cfg.get("keys", {}).get(kid) or {}).get("type") == "voice_toggle":
+                    voice.request_toggle()
             BUS.push({"ev": "key", "id": kid, "down": down})
             # 按键事件必须同时写一行日志：用户「按了半天没反应」时，
             # 只有日志能区分「根本没读到」和「读到了但没映射」。
@@ -201,10 +207,13 @@ class Roles:
         ★ 遥控器地址也要一起热更新：以前这里只管按键映射和语音键，地址改了却要
         重启客户端才生效 —— 用户看到的是"地址填对了、语音键还是没反应"。
         """
+        mappings_changed = self.cfg.get("keys") != cfg.get("keys")
         self.cfg = cfg
         addr = str(cfg.get("remote_addr") or "").strip()
         changed = False
         with self.lock:
+            if self.voice and mappings_changed:
+                self.voice.invalidate_mapped_presses()
             if self.keytap:
                 self.keytap.set_mapping(cfg.get("keys") or {})
             if self.voice:

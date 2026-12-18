@@ -305,6 +305,7 @@ class ToggleSession:
         self.phase = "idle"
         self.stream_id = None
         self.last_press_id = None
+        self.started_by_mapping = False
         self.sync = None
         self.pressed_at = None
         self.started_at = None
@@ -343,7 +344,7 @@ class ToggleSession:
                 and self.now() < deadline):
             self.last_press_id = stream_id
             self.restoring = True
-            self.pending_press = (0x02, None, pressed_at)
+            self.pending_press = (0x02, None, pressed_at, None)
             self.pending_press_due = deadline
             self.wake_deadline = 0.0
         else:
@@ -436,9 +437,15 @@ class ToggleSession:
             self.reconnect = True
             self.finish(i18n.L("遥控器拒绝续流，重连", "Remote refused to reopen the microphone, reconnecting"))
 
-    def button_press(self, codec, stream_id):
-        """HTT supplies a physical stream. START_SEARCH requests a software stream."""
+    def button_press(self, codec, stream_id, pressed_at=None, mapping_epoch=None):
+        """HTT supplies a physical stream. START_SEARCH and mapped keys request a stream."""
         now = self.now()
+        if pressed_at is None:
+            pressed_at = now
+        if mapping_epoch is not None:
+            # A HID press is already explicit. A stray HTT release must not add another press.
+            self.wake_release = False
+            self.last_signal = now
         if stream_id is not None:
             if stream_id == self.last_press_id:
                 return
@@ -467,16 +474,18 @@ class ToggleSession:
                 self.stream_id = stream_id
             self.finish(i18n.L("点按结束", "Finished by remote button"))
         elif self.capable:
-            self.start_press(codec, stream_id, now)
+            self.start_press(codec, stream_id, pressed_at, mapping_epoch)
         elif self.capable is None:
             # Two distinct presses during negotiation cancel one another.
             self.restoring = False
-            if self.pending_press and now < self.pending_press_due:
+            previous_mapping = self.pending_press[3] if self.pending_press else None
+            if (self.pending_press and now < self.pending_press_due
+                    and (previous_mapping is None or previous_mapping is self.role._mapping_epoch)):
                 self.pending_press = None
                 self.role._log("语音：再次点按，取消协商期间的开麦请求")
             else:
-                self.pending_press = (codec, stream_id, now)
-                self.pending_press_due = now + self.AUDIO_TIMEOUT
+                self.pending_press = (codec, stream_id, pressed_at, mapping_epoch)
+                self.pending_press_due = pressed_at + self.AUDIO_TIMEOUT
                 if self.caps_due is not None:
                     self.pending_press_due = min(self.pending_press_due, self.caps_due)
                 self.pending_release = False
@@ -502,8 +511,10 @@ class ToggleSession:
                 self.close_pending.add(stream_id)
         self.wake.set()
 
-    def start_press(self, codec, stream_id, pressed_at=None):
+    def start_press(self, codec, stream_id, pressed_at=None, mapping_epoch=None):
         if not self.can_start():
+            return
+        if mapping_epoch is not None and mapping_epoch is not self.role._mapping_epoch:
             return
         self.stream_id = stream_id
         if codec != 0x02 or not self.role.sink or not self.role.sink.alive:
@@ -522,7 +533,9 @@ class ToggleSession:
             self.role._active = True
             if self.role.relay_obj:
                 self.role.relay_obj.active_holder = False
-            self.role._emit("key", {"id": "voice", "down": True})
+            self.started_by_mapping = mapping_epoch is not None
+            if not self.started_by_mapping:
+                self.role._emit("key", {"id": "voice", "down": True})
             self.trace_start("开始接通遥控器音频")
             self.note(i18n.L("正在接通遥控器音频…", "Opening remote audio…"))
         else:
@@ -668,7 +681,9 @@ class ToggleSession:
             self.started_at = None
             self.pressed_at = None
             self.role._active = False
-            self.role._emit("key", {"id": "voice", "down": False})
+            if not self.started_by_mapping:
+                self.role._emit("key", {"id": "voice", "down": False})
+            self.started_by_mapping = False
         self.phase = "idle"
         self.stream_id = self.sync = None
         self.note(self.finish_note)
@@ -805,11 +820,53 @@ class VoiceRole(threading.Thread):
         self._watch = None
         self._client = None
         self._toggle = None
+        self._loop = None
+        self._mapping_epoch = object()
+        self._waiting_toggle = None
         self._reconnect_press = None
         self._idle_before_drop = False
         self._wake_deadline = 0.0
 
     # ---------- 对外 ----------
+    def invalidate_mapped_presses(self):
+        # 映射、目标或连接变化后，排队中的按键不能启动新会话或抵消新按键。
+        self._mapping_epoch = object()
+        self._waiting_toggle = None
+
+    def request_toggle(self):
+        """从 HID 线程转交按下事件，所有 ATVV 操作在语音线程执行。"""
+        if self.voice_spec.get("mode") != "toggle":
+            self._log("语音：普通键开麦需要在「语音」页选择点按开关")
+            return
+        loop = self._loop
+        if loop and not self.stop_flag.is_set():
+            try:
+                loop.call_soon_threadsafe(self._mapped_press, loop.time(), self._mapping_epoch)
+            except RuntimeError:  # 语音线程已退出
+                pass
+
+    def _mapped_press(self, pressed_at, epoch):
+        if self.stop_flag.is_set() or epoch is not self._mapping_epoch:
+            return
+        now = asyncio.get_running_loop().time()
+        if now - pressed_at >= ToggleSession.AUDIO_TIMEOUT:
+            self._log("语音：等待语音就绪超时，普通键点按已失效")
+            return
+        toggle = self._toggle
+        if toggle is None:
+            # 唤醒时 HID 可能先于 ATVV 到达。仅交给本次初始化，第二按取消。
+            pending = self._waiting_toggle
+            if pending and pending[1] is epoch and now - pending[0] < ToggleSession.AUDIO_TIMEOUT:
+                self._waiting_toggle = None
+                self._log("语音：再次点按，取消等待开麦")
+            else:
+                self._waiting_toggle = (pressed_at, epoch)
+                self._log("语音：普通键点按，等待语音就绪")
+            return
+        if toggle.can_start() and toggle.client.is_connected:
+            toggle.button_press(0x02, None, pressed_at, epoch)
+            toggle.wake.set()
+
     def _wake_monitor(self):
         wake = self._wakeup
         if wake:
@@ -826,6 +883,7 @@ class VoiceRole(threading.Thread):
         if new == (self.addr or "").strip():
             return False
         self.addr = new
+        self.invalidate_mapped_presses()
         self._reconnect_press = None
         self._wake_monitor()
         return True
@@ -842,6 +900,7 @@ class VoiceRole(threading.Thread):
     def set_voice_spec(self, spec):
         if spec and spec != self.voice_spec:
             self.voice_spec = dict(spec)
+            self.invalidate_mapped_presses()
             self._reconnect_press = None
             self._wake_monitor()
 
@@ -1014,6 +1073,7 @@ class VoiceRole(threading.Thread):
 
     async def _loop_sessions(self):
         loop = asyncio.get_running_loop()
+        self._loop = loop
         while not self.stop_flag.is_set():
             # 每个地址单独持有事件。已排队的 WinRT 回调只能唤醒旧的等待者。
             changed = asyncio.Event()
@@ -1091,6 +1151,7 @@ class VoiceRole(threading.Thread):
                     failures = 0
                 if dropped.is_set():
                     dropped.clear()
+                    self.invalidate_mapped_presses()
                     self._reconnect_press = None
                     failures = 0
                 await self._apply_voice_spec()
@@ -1191,6 +1252,7 @@ class VoiceRole(threading.Thread):
             await self._end_session(addr)
 
     async def _end_session(self, addr):
+        self.invalidate_mapped_presses()
         toggle, self._toggle = self._toggle, None
         self._idle_before_drop = bool(
             toggle and self.connected and toggle.phase == "idle" and not self._active
@@ -1275,6 +1337,9 @@ class VoiceRole(threading.Thread):
             toggle.wake_deadline = self._wake_deadline
         if toggle:
             toggle.restore_press()
+            pending, self._waiting_toggle = self._waiting_toggle, None
+            if pending:
+                self._mapped_press(*pending)
 
         def on_status(_c, data: bytearray):
             if data and self._client is client and not disconnected.is_set():

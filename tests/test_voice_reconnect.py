@@ -299,6 +299,50 @@ class VoiceReconnectTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(calls[2:], [ToggleSession.CAPS, b"\x0c\x00"])
         tap.assert_not_called()
 
+    async def test_mapped_key_wakes_remote_once_and_never_replays_on_retry(self):
+        self.device.connection_status = Link.DISCONNECTED
+        self.role.set_voice_spec({"mode": "toggle", "key": "RALT"})
+        self.service.characteristics.append(SimpleNamespace(
+            uuid="ab5e0002", properties=["write-without-response"]))
+        self.role.sink = SimpleNamespace(
+            alive=True, reset=Mock(), decoder=Mock(), feed_adpcm=Mock(), tail_delay=lambda: 0)
+        tap = self.start_patch(patch("voice.VoiceKey.tap", return_value=True))
+        writes = []
+
+        async def write(_, data, **kwargs):
+            writes.append(data)
+            status = self.toggle_notify("ab5e0004")
+            if data == ToggleSession.CAPS:
+                if len(writes) == 1:
+                    raise OSError("setup failed")
+                status(None, bytes.fromhex("0b0100020300f70100"))
+            elif data == b"\x0d\x00":
+                status(None, b"\x00\x00")
+
+        self.start_patch(patch.object(BleakClient, "write_gatt_char", side_effect=write))
+        self.launch()
+        await self.until(lambda: self.device.add_connection_status_changed.called)
+        await asyncio.to_thread(self.role.request_toggle)
+        await self.until(lambda: self.role._waiting_toggle is not None)
+        self.change_link(Link.CONNECTED)
+        await self.until(lambda: self.role.connected)
+        self.assertEqual(writes, [ToggleSession.CAPS] * 2)
+
+        self.change_link(Link.DISCONNECTED)
+        await self.until(lambda: not self.role.connected)
+        await self.until(lambda: sum(k == "log" and "Windows" in p and "等待" in p
+                                     for k, p in self.events) >= 2)
+        self.role.request_toggle()
+        self.role.request_toggle()
+        await asyncio.sleep(0)
+        self.assertIsNone(self.role._waiting_toggle)
+        self.role.request_toggle()
+        await self.until(lambda: self.role._waiting_toggle is not None)
+        self.change_link(Link.CONNECTED)
+        await self.until(lambda: len(writes) >= 4)
+        self.assertEqual(writes[2:], [ToggleSession.CAPS, b"\x0c\x00"])
+        tap.assert_not_called()
+
     async def test_idle_sleep_then_release_before_caps_recovers_one_tap(self):
         self.role.set_voice_spec({"mode": "toggle", "key": "RALT"})
         self.service.characteristics.append(SimpleNamespace(
